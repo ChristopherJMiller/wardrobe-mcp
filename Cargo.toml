@@ -1,0 +1,42 @@
+[package]
+name = "wardrobe-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "The Whering browser extension's saves (wardrobe, wishlist, moodboard), as MCP tools"
+license = "Apache-2.0"
+repository = "https://github.com/ChristopherJMiller/wardrobe-mcp"
+publish = false
+
+[dependencies]
+rmcp = { version = "3.17", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "net", "fs"] }
+tokio-util = "0.7"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "multipart", "form", "query"] }
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
+url = "2"
+schemars = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+anyhow = "1"
+thiserror = "2"
+sha2 = "0.11"
+hex = "0.4"
+base64 = "0.23"
+imagesize = "0.15"
+scraper = "0.29"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+regex = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+rsa = "0.10"
+tempfile = "3"
+
+# RSA key generation in the auth tests is slow without optimisation.
+[profile.dev.package.rsa]
+opt-level = 3
+[profile.dev.package.crypto-bigint]
+opt-level = 3

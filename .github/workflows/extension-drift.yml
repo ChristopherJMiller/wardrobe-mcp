@@ -1,0 +1,54 @@
+name: extension-drift
+
+# Downloads the Whering extension as the Chrome Web Store serves it today and
+# compares its API client with extension/fingerprint.json, the calls this server
+# implements. Nothing from the extension is run: the binary reads its
+# JavaScript as text. A red run means the extension changed a call (or just its
+# version); read the diff, then update the client and the pin together.
+
+on:
+  schedule:
+    - cron: "17 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the checker
+        run: docker build --pull --target build -t wardrobe-mcp-build .
+
+      - name: Download the extension
+        run: |
+          mkdir -p "$RUNNER_TEMP/crx"
+          id=kjdgcemdlnbdohbcmnamlnnfkjoijfol
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/crx/ext.crx" \
+            "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=158.0.0.0&acceptformat=crx2,crx3&x=id%3D${id}%26uc"
+          ls -l "$RUNNER_TEMP/crx/ext.crx"
+          sha256sum "$RUNNER_TEMP/crx/ext.crx"
+
+      - name: Compare with the pin
+        run: |
+          set +e
+          docker run --rm --network none \
+            -v "$PWD/extension:/pin:ro" -v "$RUNNER_TEMP/crx:/crx:ro" \
+            wardrobe-mcp-build /wardrobe-mcp extension-check --pin /pin/fingerprint.json --crx /crx/ext.crx > out.txt 2>&1
+          code=$?
+          set -e
+          cat out.txt
+          {
+            echo "### Whering extension"
+            echo
+            echo '```'
+            cat out.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$code"

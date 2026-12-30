@@ -1,0 +1,102 @@
+{
+  "version": "3.0.5",
+  "api_base": "https://api.whering.co.uk/app/v1/",
+  "firebase": {
+    "apiKey": "AIzaSyB-q8zrBPXb75HgvzD5brgH84Qj0TvvMsg",
+    "authDomain": "whering.firebaseapp.com",
+    "projectId": "whering"
+  },
+  "client_methods": [
+    "constructor",
+    "url",
+    "url",
+    "fetch",
+    "fetch",
+    "userByID",
+    "exchangeAuthCodeForFirebaseToken",
+    "getWishlistFolders",
+    "getMoodboards",
+    "createMoodboard",
+    "updateMoodboard",
+    "createWishlistFolder",
+    "createWishlistItem",
+    "createPiece",
+    "createPieces",
+    "uploadSingleImage"
+  ],
+  "client_strings": [
+    "Bearer ${}",
+    "PATCH",
+    "POST",
+    "Unexpected response from auth code exchange endpoint",
+    "auth/exchange-auth-code",
+    "base64",
+    "bucket/image",
+    "file",
+    "headers",
+    "images",
+    "moodboards",
+    "moodboards/${}",
+    "object",
+    "piece",
+    "piece/bulk",
+    "resource_type",
+    "shop_link",
+    "string",
+    "url",
+    "users/${}",
+    "wishlists/folders",
+    "wishlists/items"
+  ],
+  "client_keys": [
+    "Authorization",
+    "auth_code",
+    "body",
+    "headers",
+    "limit",
+    "method",
+    "page",
+    "userId"
+  ],
+  "call_sites": {
+    "createMoodboard": [
+      [
+        "imageUrls",
+        "name"
+      ]
+    ],
+    "createPiece": [
+      [
+        "image_url",
+        "shop_link"
+      ]
+    ],
+    "createWishlistFolder": [
+      [
+        "folder_name",
+        "items_to_add"
+      ]
+    ],
+    "createWishlistItem": [
+      [
+        "folders",
+        "image_url",
+        "url"
+      ]
+    ],
+    "updateMoodboard": [
+      [
+        "imagesToAdd"
+      ]
+    ],
+    "uploadSingleImage": [
+      [
+        "file",
+        "resource_type"
+      ]
+    ]
+  },
+  "image_accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+  "min_image_side": 200,
+  "list_page_size": 10
+}

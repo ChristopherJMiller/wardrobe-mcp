@@ -1,0 +1,1 @@
+{"manifest_version":3,"name":"Sample saver","version":"9.9.9","background":{"service_worker":"sw.js"},"content_scripts":[{"matches":["<all_urls>"],"js":["cs.js"]}]}
