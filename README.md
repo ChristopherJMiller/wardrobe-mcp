@@ -139,21 +139,53 @@ Metrics: `wardrobe_whering_responses_total{class}` (`ok`, `auth`, `client`,
 ## Staying matched to the extension
 
 `extension/fingerprint.json` pins what this server implements, as read from
-extension 3.0.5. It records the API base, the Firebase project, the API
-client's methods, string literals and object keys, the field names at each
-call site, the image `Accept` header, the 200 px rule and the list page size.
+the extension version it names (built into the binary; `whering_status`
+reports it). It records the API base, the Firebase config, the image `Accept`
+header, the 200 px rule and the list page size, and, **per method** of the
+extension's API client:
+
+- the string and template literals and the object keys in the method;
+- the same from any module-level function it calls by bare name. The JSON
+  helper that sets `Content-Type: application/json` and the body is reached
+  this way (`...$t(e)`), so a change to how bodies are encoded shows up on
+  each method that uses it;
+- the field names of the object literals each method is called with.
 
 ```sh
 wardrobe-mcp fingerprint --crx extension.crx       # or --dir an unpacked copy
 wardrobe-mcp extension-check --pin extension/fingerprint.json --crx extension.crx
+wardrobe-mcp unpack --crx extension.crx --out ./ext   # to read it as text
 ```
 
 The extension's JavaScript is read as text with a small tokenizer; none of it
-is run. The `extension-drift` workflow downloads the CRX from the Chrome Web
-Store every Monday and fails, with the diff, when anything differs, even just
-the version. To follow a change: update the client and tests, regenerate the
-pin with `fingerprint`, and commit both. (GitHub pauses scheduled workflows in
-a repository with no activity for 60 days; re-enable it from the Actions tab.)
+is run. `extension-check` sorts a difference by whether it reaches the calls
+this server makes: the literal values, and the methods in
+`IMPLEMENTED_METHODS` (`src/extension.rs`) with their call sites.
+
+| Exit | Meaning | What the weekly `extension-drift` workflow does |
+|------|---------|--------------------------------------------------|
+| 0 | Identical | Nothing |
+| 3 | Differs only outside our calls: the version, a method we don't mirror, a new method | Regenerates the pin, runs the test suite (which spells out every implemented method's print exactly, so it passes only if our calls are untouched), commits the pin to `main`, and starts the image build |
+| 1 | Changes a call we make | Opens (or comments on) the `extension-drift` issue with the diff and assigns Copilot to draft a fix. The run fails. **Never auto-merged**: the tests use a fake Whering, so a person merges after one real save |
+| 2 | Cannot read the extension (say, the client class moved) | Handled like 1 |
+
+Copilot works from `.github/copilot-instructions.md`, and
+`.github/workflows/copilot-setup-steps.yml` gives it a warm build and the
+current extension unpacked in `/tmp/whering-extension`. To assign Copilot, the
+workflow needs a fine-grained token in the `COPILOT_ASSIGN_TOKEN` secret
+(the job's own token cannot assign it): this repository only, with read and
+write on actions, contents, issues and pull requests. Without the secret the
+issue is opened unassigned. Leave Copilot's "Require approval for workflow
+runs" on; its pull requests are reviewed anyway.
+
+What the fingerprint cannot see: module-level code the client reaches other
+than by a bare function call (a value read from a shared object, a wrapper
+around `fetch` outside the class), and code that builds a string at run time.
+A change there passes as identical, and would show up as failed saves
+(`wardrobe_whering_responses_total{class="client"}`) instead.
+
+(GitHub pauses scheduled workflows in a repository with no activity for 60
+days; re-enable `extension-drift` from the Actions tab.)
 
 ## Running
 
@@ -188,6 +220,13 @@ checks the pin against a real copy when you have one:
 ```sh
 WHERING_EXTENSION_CRX=extension.crx cargo test --test fingerprint
 ```
+
+CI (`.github/workflows/image.yml`) runs fmt, clippy and the tests natively, with
+the cargo cache from `Swatinem/rust-cache`. It then builds the image with
+BuildKit's GitHub Actions cache. The Dockerfile compiles the dependencies in
+their own layer, against stub sources, so a change to `src/` rebuilds only this
+crate. On `main` it pushes `ghcr.io/<owner>/wardrobe-mcp:sha-<commit>` and puts
+the digest in the run summary. Deployments pin that digest by hand.
 
 ## License
 

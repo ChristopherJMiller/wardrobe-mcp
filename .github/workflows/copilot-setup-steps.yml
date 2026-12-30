@@ -1,0 +1,47 @@
+name: Copilot Setup Steps
+
+# Prepares Copilot's environment before it works on an issue: the toolchain, a
+# warm build, and the current Whering extension, unpacked as text in
+# /tmp/whering-extension (outside the repository; never run it).
+
+on:
+  workflow_dispatch:
+  push:
+    paths: [ .github/workflows/copilot-setup-steps.yml ]
+  pull_request:
+    paths: [ .github/workflows/copilot-setup-steps.yml ]
+
+jobs:
+  copilot-setup-steps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      EXTENSION_ID: kjdgcemdlnbdohbcmnamlnnfkjoijfol
+      OUT: /tmp/whering-extension
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Toolchain (from rust-toolchain.toml)
+        run: rustup toolchain install && rustc --version
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: check
+
+      - name: Build, with the tests
+        run: cargo build --locked --tests && cargo build --locked
+
+      - name: The current extension, as text
+        run: |
+          mkdir -p "$OUT"
+          curl -fsSL --retry 3 -o "$OUT/ext.crx" \
+            "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=158.0.0.0&acceptformat=crx2,crx3&x=id%3D${EXTENSION_ID}%26uc"
+          target/debug/wardrobe-mcp unpack --crx "$OUT/ext.crx" --out "$OUT/unpacked"
+          target/debug/wardrobe-mcp fingerprint --crx "$OUT/ext.crx" > "$OUT/fingerprint.json"
+          target/debug/wardrobe-mcp extension-check --pin extension/fingerprint.json --crx "$OUT/ext.crx" \
+            > "$OUT/check.txt" 2>&1 || true
+          ls -la "$OUT" "$OUT/unpacked"

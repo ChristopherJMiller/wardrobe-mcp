@@ -1,10 +1,16 @@
 name: extension-drift
 
 # Downloads the Whering extension as the Chrome Web Store serves it today and
-# compares its API client with extension/fingerprint.json, the calls this server
-# implements. Nothing from the extension is run: the binary reads its
-# JavaScript as text. A red run means the extension changed a call (or just its
-# version); read the diff, then update the client and the pin together.
+# compares its API client with extension/fingerprint.json. Nothing from the
+# extension is run: the binary reads its JavaScript as text.
+#
+#   same                      -> nothing to do
+#   differs outside our calls -> re-pin, run the suite, commit the pin to main,
+#                                and start the image build (exit 3 from the check)
+#   changes a call we make    -> open or update the `extension-drift` issue and
+#                                assign Copilot to draft a fix; the run fails.
+#                                A person merges, after one real save. Never
+#                                auto-merged (exit 1, or 2 if it cannot be read)
 
 on:
   schedule:
@@ -14,41 +20,154 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: extension-drift
+  cancel-in-progress: false
+
 jobs:
   drift:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # the re-pin commit
+      issues: write     # the drift issue
+      actions: write    # starting the image build after a re-pin
+    env:
+      EXTENSION_ID: kjdgcemdlnbdohbcmnamlnnfkjoijfol
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Toolchain (from rust-toolchain.toml)
+        run: rustup toolchain install && rustc --version
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: check
+
       - name: Build the checker
-        run: docker build --pull --target build -t wardrobe-mcp-build .
+        run: cargo build --locked && ls -l target/debug/wardrobe-mcp
 
       - name: Download the extension
         run: |
-          mkdir -p "$RUNNER_TEMP/crx"
-          id=kjdgcemdlnbdohbcmnamlnnfkjoijfol
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/crx/ext.crx" \
-            "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=158.0.0.0&acceptformat=crx2,crx3&x=id%3D${id}%26uc"
-          ls -l "$RUNNER_TEMP/crx/ext.crx"
-          sha256sum "$RUNNER_TEMP/crx/ext.crx"
+          CRX_DIR="$RUNNER_TEMP/crx"
+          echo "CRX_DIR=$CRX_DIR" >> "$GITHUB_ENV"
+          mkdir -p "$CRX_DIR"
+          curl -fsSL --retry 3 -o "$CRX_DIR/ext.crx" \
+            "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=158.0.0.0&acceptformat=crx2,crx3&x=id%3D${EXTENSION_ID}%26uc"
+          ls -l "$CRX_DIR/ext.crx"
+          sha256sum "$CRX_DIR/ext.crx"
 
       - name: Compare with the pin
+        id: check
         run: |
           set +e
-          docker run --rm --network none \
-            -v "$PWD/extension:/pin:ro" -v "$RUNNER_TEMP/crx:/crx:ro" \
-            wardrobe-mcp-build /wardrobe-mcp extension-check --pin /pin/fingerprint.json --crx /crx/ext.crx > out.txt 2>&1
+          target/debug/wardrobe-mcp extension-check --pin extension/fingerprint.json --crx "$CRX_DIR/ext.crx" \
+            > "$CRX_DIR/check.txt" 2>&1
           code=$?
           set -e
-          cat out.txt
+          cat "$CRX_DIR/check.txt"
+          case "$code" in
+            0) result=same ;;
+            3) result=outside ;;
+            1) result=implemented ;;
+            *) result=unreadable ;;
+          esac
+          # The published version, kept to digits and dots: it goes into a title and a commit.
+          version="$(target/debug/wardrobe-mcp fingerprint --crx "$CRX_DIR/ext.crx" 2>/dev/null | jq -r '.version // empty' || true)"
+          [[ "$version" =~ ^[0-9]+(\.[0-9]+){0,3}$ ]] || version=unknown
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           {
-            echo "### Whering extension"
+            echo "### Whering extension $version: $result"
             echo
             echo '```'
-            cat out.txt
+            tr '`' "'" < "$CRX_DIR/check.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          exit "$code"
+
+      - name: Re-pin (the change is outside the calls we make)
+        if: steps.check.outputs.result == 'outside'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+          PUSH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          target/debug/wardrobe-mcp fingerprint --crx "$CRX_DIR/ext.crx" > extension/fingerprint.json
+          # The suite pins every implemented method exactly, so it is green only if our calls are untouched.
+          cargo test --locked
+          {
+            echo "extension: pin Whering extension $VERSION"
+            echo
+            echo "The weekly drift check found changes only outside the calls wardrobe-mcp"
+            echo "makes, and the test suite passed with the new pin:"
+            echo
+            tr '`' "'" < "$CRX_DIR/check.txt" | sed -n '2,$p'
+          } > "$CRX_DIR/message.txt"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add extension/fingerprint.json
+          git commit -F "$CRX_DIR/message.txt"
+          git push "https://x-access-token:${PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
+          # A push made with this token starts no workflow, so start the image build by hand.
+          gh workflow run image.yml --ref main
+          echo "Re-pinned $VERSION and started the image build." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open the drift issue and hand it to Copilot
+        if: steps.check.outputs.result == 'implemented' || steps.check.outputs.result == 'unreadable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COPILOT_TOKEN: ${{ secrets.COPILOT_ASSIGN_TOKEN }}
+          RESULT: ${{ steps.check.outputs.result }}
+          VERSION: ${{ steps.check.outputs.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "$RESULT" = unreadable ]; then
+            title="The drift check cannot read Whering extension $VERSION"
+          else
+            title="Whering extension $VERSION changes calls wardrobe-mcp makes"
+          fi
+          {
+            echo "The [weekly drift check]($RUN_URL) found that the published extension no longer matches"
+            echo "\`extension/fingerprint.json\` in a call this server makes."
+            echo
+            echo '````'
+            tr '`' "'" < "$CRX_DIR/check.txt"
+            echo '````'
+            echo
+            echo "To follow it, see \`.github/copilot-instructions.md\`: change \`src/whering.rs\` /"
+            echo "\`src/firebase.rs\`, the fake Whering in \`tests/common/mod.rs\` and the tests to match"
+            echo "the extension, then regenerate the pin. The unpacked extension is in"
+            echo "\`/tmp/whering-extension\` in Copilot's environment. Read it as text; never run it."
+            echo
+            echo "**Do not merge without one real save against the account** (the tests use a fake)."
+          } > "$CRX_DIR/issue.md"
+          gh label create extension-drift --color D93F0B \
+            --description "The Whering extension changed a call wardrobe-mcp makes" --force
+          number="$(gh issue list --label extension-drift --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body-file "$CRX_DIR/issue.md"
+            echo "Commented on #$number." >> "$GITHUB_STEP_SUMMARY"
+          else
+            url="$(gh issue create --title "$title" --label extension-drift --body-file "$CRX_DIR/issue.md")"
+            number="${url##*/}"
+            echo "Opened #$number." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          # The job's own token cannot assign Copilot; a fine-grained token in COPILOT_ASSIGN_TOKEN can.
+          if [ -z "$COPILOT_TOKEN" ]; then
+            note="COPILOT_ASSIGN_TOKEN is not set, so Copilot was not assigned."
+          elif GH_TOKEN="$COPILOT_TOKEN" gh issue edit "$number" --add-assignee "@copilot"; then
+            note="Assigned Copilot to #$number."
+          else
+            note="Assigning Copilot to #$number failed; assign it by hand."
+          fi
+          echo "$note"
+          echo "$note" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail on a change to our calls
+        if: steps.check.outputs.result == 'implemented' || steps.check.outputs.result == 'unreadable'
+        run: |
+          echo "::error::The Whering extension changed a call wardrobe-mcp makes; see the extension-drift issue."
+          exit 1
