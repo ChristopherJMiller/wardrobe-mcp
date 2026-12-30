@@ -16,6 +16,15 @@ retries, headers or behaviour the extension does not have.
 - Never add telemetry or analytics, even though the extension sends some.
 - Do not edit anything under `.github/workflows/`.
 
+Three departures are deliberate, chosen by the owner; leave them as they are:
+
+- `create_piece` leaves `shop_link` out of the body when a wardrobe item has none (tried against
+  the real API).
+- `list_pieces` and `get_piece` are calls from Whering's web app, not the extension. They are not
+  in `IMPLEMENTED_METHODS` or the fingerprint, and an extension change never needs them changed.
+- Where the image comes from (a URL, an attached file, base64) changes only how the server gets
+  the bytes; the upload and create calls are the extension's.
+
 ## Following an `extension-drift` issue
 
 The issue holds the drift check's output: what changed in the extension's client, method by

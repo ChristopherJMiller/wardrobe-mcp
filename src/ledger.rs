@@ -1,10 +1,13 @@
 //! The server's own record of what it sent to Whering.
 //!
 //! Whering offers the extension no way to list a wardrobe, so this is how a resent batch avoids
-//! duplicates: a saved image (by its URL and shop link, or by its bytes' hash) is not saved to the
-//! same place again unless asked. It is also what the hourly and daily caps count.
+//! duplicates: a saved image (by its URL and shop link, by its bytes' hash, or by the caller's
+//! `external_id`) is not saved to the same place again unless asked. It is also what the hourly
+//! and daily caps count, and what marks the pieces in `list_wardrobe` that this server saved.
 //!
-//! One JSON object per line in `ledger.jsonl`, appended and flushed per entry.
+//! One JSON object per line in `ledger.jsonl`, appended and flushed per entry. It never holds image
+//! data or a file's download URL: a base64 or file save is recorded by its hash (and the file's
+//! name).
 
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
@@ -32,8 +35,19 @@ pub struct Entry {
     /// The wishlist folder's name or the moodboard's id; none for the wardrobe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// Where the image came from: `url`, `base64` or `file`. Entries from before there was a
+    /// choice have none, and were URLs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The image URL, for a `url` save only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_url: Option<String>,
+    /// The attached file's name, for a `file` save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    /// The caller's own id for the item, such as `WRD-0005`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shop_link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -117,6 +131,40 @@ impl Ledger {
             .cloned()
     }
 
+    /// The latest successful save to the same place under the same `external_id`, whatever its
+    /// image or shop link.
+    pub fn find_external(&self, destination: Destination, target: Option<&str>, external_id: &str) -> Option<Entry> {
+        self.latest(|e| {
+            e.destination == destination
+                && e.target.as_deref() == target
+                && e.external_id.as_deref() == Some(external_id)
+        })
+    }
+
+    /// The successful wardrobe save that created piece `id`.
+    pub fn find_piece(&self, id: &str) -> Option<Entry> {
+        self.latest(|e| e.destination == Destination::Wardrobe && e.id.as_deref() == Some(id))
+    }
+
+    /// Every successful save, oldest first.
+    pub fn saves(&self) -> Vec<Entry> {
+        let entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        entries
+            .iter()
+            .filter(|e| e.ok && e.action == Action::Save)
+            .cloned()
+            .collect()
+    }
+
+    fn latest(&self, hit: impl Fn(&Entry) -> bool) -> Option<Entry> {
+        let entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        entries
+            .iter()
+            .rev()
+            .find(|e| e.ok && e.action == Action::Save && hit(e))
+            .cloned()
+    }
+
     /// When each action that reached Whering happened, within `window` of `now`, oldest first.
     pub fn sent_since(&self, now: DateTime<Utc>, window: Duration) -> Vec<DateTime<Utc>> {
         let since = now - window;
@@ -135,13 +183,51 @@ mod tests {
             action: Action::Save,
             destination: Destination::Wardrobe,
             target: None,
+            source: Some("url".into()),
             source_url: Some(url.into()),
+            file_name: None,
+            external_id: None,
             shop_link: Some("https://shop.example/p".into()),
             sha256: Some(sha.into()),
             ok,
             id: ok.then(|| "piece1".into()),
             error: None,
         }
+    }
+
+    #[test]
+    fn external_ids_and_pieces() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let l = Ledger::open(dir.path()).unwrap();
+        let mut a = entry(now, "https://i/a.jpg", "aa", true);
+        a.external_id = Some("WRD-0005".into());
+        a.id = Some("p7".into());
+        l.append(a).unwrap();
+        let mut failed = entry(now, "https://i/b.jpg", "bb", false);
+        failed.external_id = Some("WRD-0006".into());
+        l.append(failed).unwrap();
+        let w = Destination::Wardrobe;
+        assert_eq!(l.find_external(w, None, "WRD-0005").unwrap().id.as_deref(), Some("p7"));
+        assert!(l.find_external(w, None, "WRD-0006").is_none());
+        assert!(l.find_external(Destination::Wishlist, Some("F"), "WRD-0005").is_none());
+        assert_eq!(l.find_piece("p7").unwrap().sha256.as_deref(), Some("aa"));
+        assert!(l.find_piece("p8").is_none());
+        assert_eq!(l.saves().len(), 1);
+    }
+
+    #[test]
+    fn reads_lines_written_before_the_new_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("ledger.jsonl"),
+            r#"{"at":"2026-12-28T10:00:00Z","action":"save","destination":"wardrobe","source_url":"https://i/a.jpg","shop_link":"https://s/p","sha256":"aa","ok":true,"id":"p1"}
+"#,
+        )
+        .unwrap();
+        let l = Ledger::open(dir.path()).unwrap();
+        let e = l.find_piece("p1").unwrap();
+        assert_eq!((e.source, e.external_id), (None, None));
     }
 
     #[test]

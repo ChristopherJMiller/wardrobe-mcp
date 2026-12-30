@@ -62,6 +62,8 @@ pub struct WState {
     pub issued: HashSet<String>,
     pub folders: Vec<String>,
     pub moodboards: Vec<(String, String)>,
+    /// Wardrobe pieces, oldest first: those `POST piece` created and any a test added by hand.
+    pub pieces: Vec<Json>,
     pub counter: usize,
     /// Fail the next non-GET API request with this status and error message.
     pub fail_next: Option<(u16, String)>,
@@ -212,6 +214,64 @@ impl FakeWhering {
     pub fn count(&self, path: &str) -> usize {
         self.log().iter().filter(|s| s.path == path).count()
     }
+
+    /// A piece added some other way (the app, the extension): this server has no record of it.
+    pub fn add_piece(&self, piece: Json) {
+        self.state.lock().unwrap().pieces.push(piece);
+    }
+}
+
+/// A stored piece, with the fields the web app's list shows. Timestamps are milliseconds.
+pub fn piece(id: &str, created_ms: i64, image_url: &str, shop_link: Json) -> Json {
+    json!({
+        "id": id, "created_at": created_ms, "updated_at": created_ms, "date_added": created_ms,
+        "image_url": image_url, "nobg_image_url": null,
+        "cropped_image_url": image_url.replace(".png", "-cropped.png"),
+        "archived": false, "tax": "short-sleeved-tshirt", "brand": null, "colours": [],
+        "shop_link": shop_link, "privacy": "public", "is_favorite": false,
+        "size": null, "season": [], "worn_count": 0, "comments": null, "price": null,
+        "care_details": null, "bg_removed": false,
+    })
+}
+
+/// The pieces list, as the web app's call gets it: every filter param non-empty.
+fn list_pieces(st: &WState, query: &Option<String>) -> Response {
+    let pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_deref().unwrap_or("").as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if let Some((k, _)) = pairs.iter().find(|(_, v)| v.is_empty()) {
+        return reply(
+            400,
+            json!({"message": [format!("{k} should not be empty")], "error": "Bad Request", "statusCode": 400}),
+        );
+    }
+    let get = |k: &str| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    if get("userId") != Some(UID) {
+        return reply(
+            403,
+            json!({"message": "missing permissions read:pieces for user null", "error": "Forbidden", "statusCode": 403}),
+        );
+    }
+    let p: usize = get("page").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let l: usize = get("limit").and_then(|v| v.parse().ok()).unwrap_or(12);
+    let mut all: Vec<Json> = st.pieces.clone();
+    if let Some(s) = get("search").map(str::to_lowercase) {
+        all.retain(|x| x.to_string().to_lowercase().contains(&s));
+    }
+    if get("sort") != Some("createdAt-asc") {
+        all.reverse();
+    }
+    let items: Vec<Json> = all.iter().skip(p * l).take(l).cloned().collect();
+    let archived = st.pieces.iter().filter(|x| x["archived"] == json!(true)).count();
+    reply(
+        200,
+        json!({
+            "archived_total": archived, "count": items.len(), "end": (p + 1) * l >= all.len(),
+            "filtered_total": all.len(), "filtering_options": {"colours": [], "brands": []}, "page": p,
+            "pieces": items, "slots": [], "total": st.pieces.len(),
+            "unarchived_total": st.pieces.len() - archived,
+        }),
+    )
 }
 
 async fn handle(State(state): State<Arc<Mutex<WState>>>, req: Request) -> Response {
@@ -392,11 +452,43 @@ async fn handle(State(state): State<Arc<Mutex<WState>>>, req: Request) -> Respon
                 json!({"image_name": format!("img{n}.png"), "image_url": format!("https://firebasestorage.example/o/img{n}.png")}),
             )
         }
-        ("POST", "piece") => reply(
-            201,
-            json!({"id": format!("p{n}"), "image_url": json["image_url"], "shop_link": json["shop_link"],
-                "privacy": "public", "bg_removed": false}),
-        ),
+        ("POST", "piece") => {
+            if !json["image_url"].is_string() {
+                return reply(400, json!({"error": "image_url must be a string"}));
+            }
+            // As the real one: without a shop_link key, the piece's is null.
+            let id = format!("p{n}");
+            let image_url = json["image_url"].as_str().unwrap_or_default().to_string();
+            let created = Utc::now().timestamp_millis() + n as i64;
+            st.pieces.push(piece(
+                &id,
+                created,
+                &image_url,
+                json.get("shop_link").cloned().unwrap_or(Json::Null),
+            ));
+            reply(
+                201,
+                json!({"id": id, "image_url": json["image_url"], "shop_link": json.get("shop_link").cloned().unwrap_or(Json::Null),
+                    "privacy": "public", "bg_removed": false}),
+            )
+        }
+        ("GET", "piece") => list_pieces(&st, &query),
+        ("GET", p) if p.starts_with("piece/") => {
+            if query_param(&query, "userId").as_deref() != Some(UID) || query.as_deref().unwrap_or("").contains('&') {
+                return reply(
+                    403,
+                    json!({"message": "Forbidden", "error": "Forbidden", "statusCode": 403}),
+                );
+            }
+            let id = &p["piece/".len()..];
+            match st.pieces.iter().find(|x| x["id"] == json!(id)) {
+                Some(x) => reply(200, x.clone()),
+                None => reply(
+                    404,
+                    json!({"message": "Piece not found", "error": "Not Found", "statusCode": 404}),
+                ),
+            }
+        }
         _ => reply(
             404,
             json!({"message": format!("Cannot {method} /app/v1/{api}"), "error": "Not Found"}),
@@ -416,37 +508,94 @@ pub fn png(width: u32, height: u32, tag: &str) -> Vec<u8> {
     v
 }
 
+/// A JPEG's start and frame header (SOF0); `tag` makes each one's bytes differ.
+pub fn jpeg(width: u16, height: u16, tag: &str) -> Vec<u8> {
+    let mut v = vec![0xff, 0xd8, 0xff, 0xe0, 0, 16];
+    v.extend(b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0");
+    v.extend([0xff, 0xc0, 0, 17, 8]);
+    v.extend(height.to_be_bytes());
+    v.extend(width.to_be_bytes());
+    v.extend([3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+    v.extend(tag.as_bytes());
+    v
+}
+
+pub fn gif(width: u16, height: u16) -> Vec<u8> {
+    let mut v = b"GIF89a".to_vec();
+    v.extend(width.to_le_bytes());
+    v.extend(height.to_le_bytes());
+    v.extend([0, 0, 0]);
+    v
+}
+
+pub fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Whether `haystack` holds any 40-character stretch of `secret`.
+pub fn shares_40_chars(haystack: &str, secret: &str) -> bool {
+    let h = haystack.as_bytes();
+    if h.len() < 40 {
+        return false;
+    }
+    let windows: HashSet<&[u8]> = h.windows(40).collect();
+    secret.as_bytes().windows(40).any(|w| windows.contains(w))
+}
+
 /// One request to the shop: (path, Accept, User-Agent).
 pub type Hit = (String, Option<String>, Option<String>);
+
+/// Files the shop serves, by name: (content type, bytes).
+pub type Files = Arc<Mutex<BTreeMap<String, (String, Vec<u8>)>>>;
+
+/// The signature a fake file URL carries, as OpenAI's signed download URLs do.
+pub const FILE_SIG: &str = "sig=SIGNED-download-token-0123456789";
 
 #[derive(Clone)]
 pub struct FakeShop {
     pub url: String,
     pub hits: Arc<Mutex<Vec<Hit>>>,
+    /// What `/files/<name>` serves.
+    pub files: Files,
 }
 
 impl FakeShop {
     /// Serves `/img/<W>x<H>-<tag>.png`, `/img/logo.svg`, `/img/page.html`, `/p/tee` (a product
-    /// page), `/blocked` (403) and `/check` (a bot check). Anything else is a 404.
+    /// page), `/blocked` (403), `/check` (a bot check), and `/files/<name>?<FILE_SIG>` (a file's
+    /// signed download URL; without the signature, 403). Anything else is a 404.
     pub async fn start() -> FakeShop {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let url = format!("http://{addr}");
         let hits = Arc::new(Mutex::new(Vec::new()));
+        let files: Files = Arc::default();
         let h = hits.clone();
+        let f = files.clone();
         let app = Router::new().fallback(move |req: Request| {
             let h = h.clone();
+            let f = f.clone();
             async move {
                 let path = req.uri().path().to_string();
                 let header = |n: &str| req.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
                 h.lock()
                     .unwrap()
                     .push((path.clone(), header("accept"), header("user-agent")));
+                if let Some(name) = path.strip_prefix("/files/") {
+                    if req.uri().query() != Some(FILE_SIG) {
+                        return (StatusCode::FORBIDDEN, "bad signature").into_response();
+                    }
+                    return match f.lock().unwrap().get(name) {
+                        Some((ct, bytes)) => {
+                            ([(axum::http::header::CONTENT_TYPE, ct.clone())], bytes.clone()).into_response()
+                        }
+                        None => (StatusCode::NOT_FOUND, "no").into_response(),
+                    };
+                }
                 shop(&path)
             }
         });
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        FakeShop { url, hits }
+        FakeShop { url, hits, files }
     }
 
     pub fn img(&self, w: u32, h: u32, tag: &str) -> String {
@@ -455,6 +604,20 @@ impl FakeShop {
 
     pub fn page(&self) -> String {
         format!("{}/p/tee?c=white", self.url)
+    }
+
+    /// Serve `bytes` as `content_type` and return the file object ChatGPT would pass for it.
+    pub fn file(&self, name: &str, content_type: &str, bytes: Vec<u8>) -> Json {
+        self.files
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), (content_type.to_string(), bytes));
+        json!({
+            "download_url": format!("{}/files/{name}?{FILE_SIG}", self.url),
+            "file_id": format!("file_{name}"),
+            "mime_type": content_type,
+            "file_name": name,
+        })
     }
 }
 
@@ -603,4 +766,20 @@ impl FakeIssuer {
     pub fn token(&self, email: &str, aud: &str) -> String {
         self.sign(0, &self.claims(email, json!(aud)))
     }
+}
+
+/// An image header followed by `n` bytes of noise, so its base64 is long and unrepetitive.
+pub fn noisy(mut header: Vec<u8>, n: usize) -> Vec<u8> {
+    // xorshift, seeded from the header (FNV-1a), so each image's noise differs.
+    let mut x: u32 = header
+        .iter()
+        .fold(2_166_136_261u32, |h, b| (h ^ u32::from(*b)).wrapping_mul(16_777_619))
+        | 1;
+    for _ in 0..n {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        header.push((x >> 24) as u8);
+    }
+    header
 }

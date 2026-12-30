@@ -6,6 +6,11 @@ use std::time::Duration;
 
 use crate::saver::Limits;
 
+const MIB: u64 = 1024 * 1024;
+
+/// The largest MCP request body accepted by default: room for a few base64 images.
+pub const DEFAULT_MAX_REQUEST_BYTES: usize = 24 * MIB as usize;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: SocketAddr,
@@ -19,6 +24,8 @@ pub struct Config {
     /// Where the ledger lives.
     pub data_dir: PathBuf,
     pub limits: Limits,
+    /// The largest MCP request body, in bytes (rmcp's own default is 4 MiB).
+    pub max_request_bytes: usize,
 }
 
 fn list(v: Option<String>) -> Vec<String> {
@@ -83,6 +90,7 @@ impl Config {
             per_call: d.per_call,
             call_budget: Duration::from_secs(number("CALL_BUDGET_SECS", d.call_budget.as_secs(), 15, 600)),
         };
+        let max_request_bytes = number("MAX_REQUEST_BYTES", DEFAULT_MAX_REQUEST_BYTES as u64, MIB, 64 * MIB) as usize;
 
         if errs.is_empty() {
             Ok(Config {
@@ -94,6 +102,7 @@ impl Config {
                 refresh_token_file,
                 data_dir: PathBuf::from(get("DATA_DIR").unwrap_or_else(|| "/data".into())),
                 limits,
+                max_request_bytes,
             })
         } else {
             Err(errs)
@@ -140,6 +149,27 @@ mod tests {
         assert_eq!(c.data_dir, PathBuf::from("/data"));
         assert_eq!(c.limits.min_gap, Duration::from_secs(5));
         assert_eq!((c.limits.per_hour, c.limits.per_day, c.limits.per_call), (60, 150, 10));
+        assert_eq!(c.max_request_bytes, 24 * 1024 * 1024);
+    }
+
+    #[test]
+    fn request_size_is_bytes_from_1_to_64_mib() {
+        for (v, ok) in [
+            ("1048576", Some(1048576)),
+            ("67108864", Some(67108864)),
+            ("25165824", Some(25165824)),
+            ("1048575", None),
+            ("67108865", None),
+            ("24MiB", None),
+        ] {
+            let mut m = base();
+            m.insert("MAX_REQUEST_BYTES", v);
+            match (load(&m), ok) {
+                (Ok(c), Some(n)) => assert_eq!(c.max_request_bytes, n, "{v}"),
+                (Err(e), None) => assert!(e[0].contains("MAX_REQUEST_BYTES"), "{e:?}"),
+                (r, _) => panic!("{v}: {:?}", r.map(|c| c.max_request_bytes)),
+            }
+        }
     }
 
     #[test]

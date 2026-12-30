@@ -1,26 +1,34 @@
 //! Saving images, one at a time, as the extension does when you click.
 //!
-//! Each item is the extension's single-item flow: fetch the image, upload it with the
+//! Each item is the extension's single-item flow: get the image, upload it with the
 //! destination's `resource_type`, then create the piece, the wishlist item or the moodboard
-//! addition. Around that, what a batch needs:
+//! addition. The image comes from exactly one of a URL (fetched, as the extension does), base64
+//! sent in the call, or a file the user attached in ChatGPT (downloaded from its signed URL); only
+//! the getting differs. Around that, what a batch needs:
 //! - a person's pace: at least `min_gap` between items, across every call;
 //! - caps per hour and per day, counted from the ledger, so they survive restarts;
-//! - no repeats: an image already saved to the same place is skipped unless `force`;
+//! - no repeats: an image already saved to the same place (by URL, by its bytes' hash, or by the
+//!   caller's `external_id`) is skipped unless `force`;
 //! - a time budget per call: items left when it runs out are reported as not attempted, and
 //!   resending the same batch skips what was saved;
 //! - one result per item; one failure does not stop the rest (a broken link does).
+//!
+//! What goes back, into the ledger or into metrics never holds base64 or a file's download URL: a
+//! base64 item is described by `"source": "base64"` and its image's type, size and hash, and a file
+//! by its index, id and name.
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use tokio::sync::Mutex;
 use url::Url;
 
 use crate::extension::Destination;
-use crate::images::{Image, ImageFetcher};
+use crate::images::{self, Image, ImageError, ImageFetcher};
 use crate::ledger::{Action, Entry, Ledger};
 use crate::metrics::Metrics;
 use crate::whering::{Whering, WheringError};
@@ -72,11 +80,100 @@ impl Target {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct ItemIn {
-    pub image_url: String,
-    pub shop_link: Option<String>,
+/// A file the user attached in ChatGPT, as the Apps SDK passes it to a tool (`openai/fileParams`).
+/// `download_url` is a short-lived signed URL: it is fetched, and never shown, recorded or logged.
+#[derive(Clone, Deserialize)]
+pub struct ChatFile {
+    pub download_url: String,
+    pub file_id: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub file_name: Option<String>,
 }
+
+impl fmt::Debug for ChatFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChatFile")
+            .field("download_url", &"<signed URL>")
+            .field("file_id", &self.file_id)
+            .field("mime_type", &self.mime_type)
+            .field("file_name", &self.file_name)
+            .finish()
+    }
+}
+
+/// One item of a batch, as asked. It should name exactly one image source; one that names none
+/// or several is reported, and the rest of the batch goes on.
+#[derive(Clone, Default)]
+pub struct ItemIn {
+    pub image_url: Option<String>,
+    /// Plain base64 or a `data:` URI.
+    pub image_base64: Option<String>,
+    /// A 0-based index into the batch's files.
+    pub image_file: Option<u32>,
+    pub shop_link: Option<String>,
+    /// The caller's own id for the item, such as `WRD-0005`.
+    pub external_id: Option<String>,
+}
+
+impl ItemIn {
+    pub fn url(image_url: impl Into<String>, shop_link: Option<String>) -> Self {
+        ItemIn {
+            image_url: Some(image_url.into()),
+            shop_link,
+            ..ItemIn::default()
+        }
+    }
+
+    pub fn base64(data: impl Into<String>, shop_link: Option<String>) -> Self {
+        ItemIn {
+            image_base64: Some(data.into()),
+            shop_link,
+            ..ItemIn::default()
+        }
+    }
+
+    pub fn file(index: u32, shop_link: Option<String>) -> Self {
+        ItemIn {
+            image_file: Some(index),
+            shop_link,
+            ..ItemIn::default()
+        }
+    }
+
+    pub fn external_id(mut self, id: impl Into<String>) -> Self {
+        self.external_id = Some(id.into());
+        self
+    }
+}
+
+impl fmt::Debug for ItemIn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ItemIn")
+            .field("image_url", &self.image_url)
+            .field(
+                "image_base64",
+                &self.image_base64.as_ref().map(|b| format!("<{} characters>", b.len())),
+            )
+            .field("image_file", &self.image_file)
+            .field("shop_link", &self.shop_link)
+            .field("external_id", &self.external_id)
+            .finish()
+    }
+}
+
+/// `external_id`: 1 to 64 characters from `[A-Za-z0-9._:/-]`, starting with a letter or digit.
+pub fn valid_external_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
+}
+
+pub const EXTERNAL_ID_RULE: &str =
+    "external_id must be 1 to 64 characters from A-Z a-z 0-9 . _ : / -, starting with a letter or digit";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -108,11 +205,32 @@ pub struct ImageInfo {
     pub height: u32,
     pub content_type: String,
     pub bytes: usize,
+    pub sha256: String,
+}
+
+/// Which attached file an item named: never its download URL.
+#[derive(Debug, Clone, Serialize)]
+pub struct FileOut {
+    pub index: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ItemOut {
-    pub image_url: String,
+    /// Where the image came from: `url`, `base64` or `file`. Absent when the item named none or
+    /// several.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<&'static str>,
+    /// The image URL, for a `url` item that is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<FileOut>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shop_link: Option<String>,
     pub status: Status,
@@ -121,7 +239,7 @@ pub struct ItemOut {
     pub id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<ImageInfo>,
-    /// For a duplicate: when it was saved, and as what.
+    /// For a duplicate: when it was saved, as what, and what matched.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_before: Option<Json>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -129,10 +247,13 @@ pub struct ItemOut {
 }
 
 impl ItemOut {
-    fn new(item: &ItemIn, status: Status) -> Self {
+    fn new(status: Status) -> Self {
         ItemOut {
-            image_url: item.image_url.clone(),
-            shop_link: item.shop_link.clone(),
+            source: None,
+            image_url: None,
+            file: None,
+            external_id: None,
+            shop_link: None,
             status,
             id: None,
             image: None,
@@ -141,9 +262,18 @@ impl ItemOut {
         }
     }
 
+    fn with(&self, status: Status) -> Self {
+        ItemOut { status, ..self.clone() }
+    }
+
     fn because(mut self, reason: impl Into<String>) -> Self {
         self.reason = Some(reason.into());
         self
+    }
+
+    /// The result of an item that cannot be attempted.
+    fn refuse(self, reason: impl Into<String>) -> Box<Self> {
+        Box::new(self.because(reason))
     }
 }
 
@@ -157,6 +287,135 @@ pub struct BatchOut {
     pub counts: std::collections::BTreeMap<&'static str, usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// Where one item's image comes from, once the item is known to name exactly one.
+enum Source {
+    Url(String),
+    Base64(String),
+    File(ChatFile),
+}
+
+impl Source {
+    fn name(&self) -> &'static str {
+        match self {
+            Source::Url(_) => "url",
+            Source::Base64(_) => "base64",
+            Source::File(_) => "file",
+        }
+    }
+}
+
+/// An item that can be attempted, and how its result describes it.
+struct Prepared {
+    source: Source,
+    shop_link: Option<String>,
+    external_id: Option<String>,
+    label: ItemOut,
+}
+
+/// Check an item's fields. `Err` is its result (skipped, with the reason).
+fn prepare(item: ItemIn, files: &[ChatFile], dest: Destination) -> Result<Prepared, Box<ItemOut>> {
+    let ItemIn {
+        image_url,
+        image_base64,
+        image_file,
+        shop_link,
+        external_id,
+    } = item;
+    let image_url = image_url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+    let image_base64 = image_base64.filter(|b| !b.trim().is_empty());
+    let external_id = external_id.map(|e| e.trim().to_string()).filter(|e| !e.is_empty());
+    let shop_link = shop_link.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let id_ok = external_id.as_deref().map(valid_external_id);
+    let shop_ok = shop_link.as_deref().map(is_http_url);
+
+    // Say back only what is safe to: a URL that is one, a valid id, never base64.
+    let mut label = ItemOut::new(Status::Skipped);
+    label.image_url = image_url.clone().filter(|u| is_http_url(u));
+    if id_ok == Some(true) {
+        label.external_id = external_id.clone();
+    }
+    if dest != Destination::Moodboard && shop_ok == Some(true) {
+        label.shop_link = shop_link.clone();
+    }
+    if let Some(i) = image_file {
+        let f = files.get(i as usize);
+        label.file = Some(FileOut {
+            index: i,
+            file_id: f.and_then(|f| short(&f.file_id, 128)),
+            file_name: f.and_then(|f| f.file_name.as_deref().and_then(|n| short(n, 255))),
+        });
+    }
+
+    let given: Vec<&str> = [
+        ("image_url", image_url.is_some()),
+        ("image_base64", image_base64.is_some()),
+        ("image_file", image_file.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(name, here)| here.then_some(name))
+    .collect();
+    let source = match (image_url, image_base64, image_file) {
+        _ if given.is_empty() => {
+            return Err(label.refuse("give the image as one of image_url, image_base64 or image_file"))
+        }
+        _ if given.len() > 1 => {
+            return Err(label.refuse(format!(
+                "give only one of image_url, image_base64 or image_file; this item has {}",
+                given.join(" and ")
+            )))
+        }
+        (Some(u), _, _) => Source::Url(u),
+        (_, Some(b), _) => Source::Base64(b),
+        (_, _, Some(i)) => match files.get(i as usize) {
+            Some(f) => Source::File(f.clone()),
+            None => {
+                label.source = Some("file");
+                return Err(label.refuse(format!(
+                    "image_file {i} is out of range: image_files has {} file{}",
+                    files.len(),
+                    if files.len() == 1 { "" } else { "s" }
+                )));
+            }
+        },
+        _ => unreachable!("one source is given"),
+    };
+    label.source = Some(source.name());
+    if let Source::Url(u) = &source {
+        if u.get(..5).is_some_and(|h| h.eq_ignore_ascii_case("data:")) {
+            return Err(label.refuse("a data: URI is not fetched; send it as image_base64"));
+        }
+    }
+    if id_ok == Some(false) {
+        return Err(label.refuse(EXTERNAL_ID_RULE));
+    }
+    // The extension always has a shop link for wishlists (the image's link, or the page), and none
+    // for moodboards. The wardrobe takes a piece without one.
+    let shop_link = match (dest, shop_link, shop_ok) {
+        (Destination::Moodboard, _, _) => None,
+        (_, Some(s), Some(true)) => Some(s),
+        (Destination::Wardrobe, None, _) => None,
+        (Destination::Wardrobe, Some(_), _) => {
+            return Err(label.refuse("shop_link must be the product page's http(s) URL; leave it out if there is none"))
+        }
+        (Destination::Wishlist, _, _) => return Err(label.refuse("needs a shop_link: the product page's http(s) URL")),
+    };
+    Ok(Prepared {
+        source,
+        shop_link,
+        external_id,
+        label,
+    })
+}
+
+fn is_http_url(s: &str) -> bool {
+    Url::parse(s).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+}
+
+/// `s`, when it is short enough to say back.
+fn short(s: &str, max: usize) -> Option<String> {
+    (!s.is_empty() && s.chars().count() <= max).then(|| s.to_string())
 }
 
 pub struct Saver {
@@ -230,10 +489,23 @@ impl Saver {
         Ok(())
     }
 
+    /// A batch with no attached files.
     pub async fn save(
         &self,
         target: Target,
         items: Vec<ItemIn>,
+        dry_run: bool,
+        force: bool,
+    ) -> Result<BatchOut, String> {
+        self.save_with_files(target, items, &[], dry_run, force).await
+    }
+
+    /// A batch whose items may name `files` by index.
+    pub async fn save_with_files(
+        &self,
+        target: Target,
+        items: Vec<ItemIn>,
+        files: &[ChatFile],
         dry_run: bool,
         force: bool,
     ) -> Result<BatchOut, String> {
@@ -252,11 +524,13 @@ impl Saver {
         let mut gate = self.gate.lock().await;
         let mut stop: Option<String> = None;
 
-        for item in &items {
-            let out = match &stop {
-                Some(why) => ItemOut::new(item, Status::NotAttempted).because(why.clone()),
-                None => {
-                    let (out, halt) = self.one(&target, item, dry_run, force, &mut gate, started).await;
+        // Items are taken one by one, so each one's base64 is freed once it is decoded.
+        for item in items {
+            let out = match (prepare(item, files, dest), &stop) {
+                (Err(out), _) => *out,
+                (Ok(p), Some(why)) => p.label.with(Status::NotAttempted).because(why.clone()),
+                (Ok(p), None) => {
+                    let (out, halt) = self.one(&target, p, dry_run, force, &mut gate, started).await;
                     stop = halt;
                     out
                 }
@@ -291,93 +565,106 @@ impl Saver {
     async fn one(
         &self,
         target: &Target,
-        item: &ItemIn,
+        item: Prepared,
         dry_run: bool,
         force: bool,
         gate: &mut Option<Instant>,
         started: Instant,
     ) -> (ItemOut, Option<String>) {
         let dest = target.destination();
-        // The extension always has a shop link for the wardrobe and wishlists (the image's link,
-        // or the page), and none for moodboards.
-        let shop_link = match (dest, item.shop_link.as_deref().map(str::trim)) {
-            (Destination::Moodboard, _) => None,
-            (_, Some(s)) if Url::parse(s).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) => Some(s.to_string()),
-            (_, _) => {
-                return (
-                    ItemOut::new(item, Status::Skipped).because("needs a shop_link: the product page's http(s) URL"),
-                    None,
-                )
+        let Prepared {
+            source,
+            shop_link,
+            external_id,
+            label,
+        } = item;
+        let repeat = |e: Entry, by: &str| {
+            let mut out = label
+                .with(Status::Duplicate)
+                .because("already saved here; pass force to save it again");
+            let mut before = serde_json::Map::new();
+            before.insert("at".into(), serde_json::json!(e.at));
+            before.insert("id".into(), serde_json::json!(e.id));
+            if let Some(x) = e.external_id {
+                before.insert("external_id".into(), Json::String(x));
             }
-        };
-        let item = ItemIn {
-            image_url: item.image_url.trim().to_string(),
-            shop_link: shop_link.clone(),
-        };
-        let repeat = |e: Entry| {
-            let mut out =
-                ItemOut::new(&item, Status::Duplicate).because("already saved here; pass force to save it again");
-            out.saved_before = Some(serde_json::json!({"at": e.at, "id": e.id}));
+            before.insert("matched".into(), Json::String(by.into()));
+            out.saved_before = Some(Json::Object(before));
             out
         };
         if !force {
-            if let Some(e) =
-                self.ledger
-                    .find_saved(dest, target.key(), Some(&item.image_url), None, shop_link.as_deref())
-            {
-                return (repeat(e), None);
+            if let Some(x) = external_id.as_deref() {
+                if let Some(e) = self.ledger.find_external(dest, target.key(), x) {
+                    return (repeat(e, "external_id"), None);
+                }
+            }
+            if let Source::Url(u) = &source {
+                if let Some(e) = self
+                    .ledger
+                    .find_saved(dest, target.key(), Some(u), None, shop_link.as_deref())
+                {
+                    return (repeat(e, "image_url"), None);
+                }
             }
         }
-        let image = match self.images.fetch(&item.image_url).await {
+        let source_name = source.name();
+        let (image, source_url) = match source {
+            Source::Url(u) => (self.images.fetch(&u).await, Some(u)),
+            // Decoding a large string is a few tens of milliseconds of work: off the async threads.
+            Source::Base64(b) => (
+                tokio::task::spawn_blocking(move || images::decode_base64(b))
+                    .await
+                    .unwrap_or(Err(ImageError::Unreadable)),
+                None,
+            ),
+            Source::File(f) => (self.images.fetch_file(&f.download_url).await, None),
+        };
+        let image = match image {
             Ok(i) => i,
-            Err(e) => return (ItemOut::new(&item, Status::Skipped).because(e.to_string()), None),
+            Err(e) => return (label.with(Status::Skipped).because(e.to_string()), None),
         };
         let info = ImageInfo {
             width: image.width,
             height: image.height,
             content_type: image.content_type.clone(),
             bytes: image.bytes.len(),
+            sha256: image.sha256.clone(),
         };
         if !force {
             if let Some(e) = self
                 .ledger
                 .find_saved(dest, target.key(), None, Some(&image.sha256), shop_link.as_deref())
             {
-                let mut out = repeat(e);
+                let mut out = repeat(e, "sha256");
                 out.image = Some(info);
                 return (out, None);
             }
         }
         if dry_run {
-            let mut out = ItemOut::new(&item, Status::WouldSave);
+            let mut out = label.with(Status::WouldSave);
             out.image = Some(info);
             return (out, None);
         }
         match self.wait_turn(gate, started).await {
             Ok(()) => {}
-            Err(Hold::Cap(why)) => {
-                return (
-                    ItemOut::new(&item, Status::NotAttempted).because(why.clone()),
-                    Some(why),
-                )
-            }
+            Err(Hold::Cap(why)) => return (label.with(Status::NotAttempted).because(why.clone()), Some(why)),
             Err(Hold::Budget) => {
                 let why = "this call's time budget ran out".to_string();
-                return (
-                    ItemOut::new(&item, Status::NotAttempted).because(why.clone()),
-                    Some(why),
-                );
+                return (label.with(Status::NotAttempted).because(why.clone()), Some(why));
             }
         }
         let sha = image.sha256.clone();
-        let result = self.send(target, &item, image).await;
+        let result = self.send(target, shop_link.as_deref(), image).await;
         *gate = Some(Instant::now());
         let mut entry = Entry {
             at: Utc::now(),
             action: Action::Save,
             destination: dest,
             target: target.key().map(str::to_string),
-            source_url: Some(item.image_url.clone()),
+            source: Some(source_name.to_string()),
+            source_url,
+            file_name: label.file.as_ref().and_then(|f| f.file_name.clone()),
+            external_id: external_id.clone(),
             shop_link: shop_link.clone(),
             sha256: Some(sha),
             ok: false,
@@ -388,7 +675,7 @@ impl Saver {
             Ok(id) => {
                 entry.ok = true;
                 entry.id = id.clone();
-                let mut out = ItemOut::new(&item, Status::Saved);
+                let mut out = label.with(Status::Saved);
                 out.id = id;
                 (out, None)
             }
@@ -397,7 +684,7 @@ impl Saver {
                 let halt = e
                     .is_link_failure()
                     .then(|| format!("the Whering link is broken ({e}); nothing more was sent"));
-                (ItemOut::new(&item, Status::Failed).because(e.to_string()), halt)
+                (label.with(Status::Failed).because(e.to_string()), halt)
             }
         };
         out.image = Some(info);
@@ -414,16 +701,24 @@ impl Saver {
     }
 
     /// The extension's calls for one image. Returns the created item's id, when there is one.
-    async fn send(&self, target: &Target, item: &ItemIn, image: Image) -> Result<Option<String>, WheringError> {
+    async fn send(
+        &self,
+        target: &Target,
+        shop_link: Option<&str>,
+        image: Image,
+    ) -> Result<Option<String>, WheringError> {
         let dest = target.destination();
         let uploaded = self
             .whering
             .upload_single_image(dest, image.bytes, &image.content_type)
             .await?;
-        let shop = item.shop_link.as_deref().unwrap_or_default();
         let created = match target {
-            Target::Wardrobe => self.whering.create_piece(&uploaded, shop).await?,
-            Target::Wishlist { folder } => self.whering.create_wishlist_item(folder, shop, &uploaded).await?,
+            Target::Wardrobe => self.whering.create_piece(&uploaded, shop_link).await?,
+            Target::Wishlist { folder } => {
+                self.whering
+                    .create_wishlist_item(folder, shop_link.unwrap_or_default(), &uploaded)
+                    .await?
+            }
             Target::Moodboard { id } => self.whering.update_moodboard(id, &uploaded).await?,
         };
         Ok(match target {
@@ -459,7 +754,10 @@ impl Saver {
                 action: kind,
                 destination: dest,
                 target: Some(name.to_string()),
+                source: None,
                 source_url: None,
+                file_name: None,
+                external_id: None,
                 shop_link: None,
                 sha256: None,
                 ok: result.is_ok(),
@@ -468,5 +766,33 @@ impl Saver {
             })
             .map_err(|e| format!("could not record this in the ledger: {e}"))?;
         result.map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_ids() {
+        for ok in ["WRD-0005", "a", "x.y_z:1/2-3", &"A".repeat(64)] {
+            assert!(valid_external_id(ok), "{ok}");
+        }
+        for bad in ["", "-WRD", ".a", "WRD 5", "WRD#5", "é1", &"A".repeat(65)] {
+            assert!(!valid_external_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn debug_never_prints_base64_or_a_signed_url() {
+        let item = ItemIn::base64("iVBORw0KGgoAAAANSUhEUgAAAZAAAAIVCAYAAAA", None);
+        assert!(!format!("{item:?}").contains("iVBOR"));
+        let f = ChatFile {
+            download_url: "https://files.example/x?sig=secret".into(),
+            file_id: "file_1".into(),
+            mime_type: None,
+            file_name: Some("a.jpg".into()),
+        };
+        assert!(!format!("{f:?}").contains("secret"));
     }
 }

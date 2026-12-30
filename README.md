@@ -4,11 +4,15 @@ An [MCP](https://modelcontextprotocol.io) server that saves clothes to a
 [Whering](https://whering.co.uk) account, so an assistant can add a batch of
 pieces from a conversation instead of one hover at a time.
 
-It does nothing Whering's own browser extension, *Whering: Save to Wardrobe*,
-doesn't. It makes the same calls in the same order with the same bodies: an
-image and the product page it came from, saved to the wardrobe, a wishlist
-folder or a moodboard. It runs them one item at a time, at a person's pace.
-Whering removes the background and classifies each piece itself.
+Its saves are those of Whering's own browser extension, *Whering: Save to
+Wardrobe*: the same calls in the same order with the same bodies, an image and
+the product page it came from (when there is one) saved to the wardrobe, a
+wishlist folder or a moodboard. It runs them one item at a time, at a person's
+pace. Whering removes the background and classifies each piece itself. The
+image can be a URL, as with the extension, a file the user attached in
+ChatGPT, or base64; the server uploads the bytes itself either way, so no image
+needs public hosting. Two reads, the wardrobe list and a single piece, are the
+calls Whering's web app makes, since the extension has none.
 
 **This is not a public API.** It is the private API the extension uses, read
 from the extension's own code. Whering can change it at any time, and its
@@ -26,17 +30,65 @@ the token check off. It serves one Whering account.
 |------|--------------|-------------|
 | `whering_status` | Whether the link works, the account's first name, saves used against the caps | read-only |
 | `find_product_images` | For a product page URL: candidate images (`og:image`, JSON-LD `Product.image`, large `<img>`s) and the shop link. Many retailers refuse server fetches; the result says so (`blocked`), and the assistant can pass image URLs it found itself | read-only |
-| `save_to_wardrobe` | Up to 10 `{image_url, shop_link}` per call, with `dry_run` and `force` | idempotent |
+| `save_to_wardrobe` | Up to 10 items per call, each one image (`image_url`, `image_file` or `image_base64`) with an optional `shop_link` and `external_id`; `image_files`, `dry_run` and `force` | idempotent |
 | `list_wishlist_folders` | The wishlist folders | read-only |
 | `create_wishlist_folder` | A new folder | |
-| `save_to_wishlist` | Up to 10 items into a folder | idempotent |
+| `save_to_wishlist` | Up to 10 items into a folder, the same way; each needs its `shop_link` | idempotent |
 | `list_moodboards` | The moodboards, with their ids | read-only |
 | `create_moodboard` | A new moodboard | |
-| `add_to_moodboard` | Up to 10 image URLs onto a moodboard | idempotent |
+| `add_to_moodboard` | Up to 10 images onto a moodboard, as `items` like the above (no shop link), or `image_urls` as before | idempotent |
+| `list_wardrobe` | One page (12 pieces) of the wardrobe, as Whering's web app lists it: `{page, sort, search}`. Each piece: `id`, `category`, `image`, `created_at`, `archived`, `brand`, `shop_link`, `colours`, `is_favorite`, `privacy`, and `saved_by_us` (`external_id`, `saved_at`, `sha256`) when this server saved it | read-only |
+| `get_wardrobe_piece` | One piece by id: the list's fields, plus `size`, `season`, `worn_count`, `price`, `care_details`, `comments` | read-only |
+| `find_saved` | This server's own record of past saves, looked up by `external_id` or image `sha256` (up to 100 of each): destination, folder or moodboard, piece id, when. No Whering call | read-only |
 
-None is destructive, and all are open-world. Like the extension, the server
-cannot list, edit or delete wardrobe pieces; do that in the Whering app. New
-wardrobe pieces are public by default, as they are from the extension.
+None is destructive, and all are open-world. The server cannot edit or delete
+wardrobe pieces; do that in the Whering app. New wardrobe pieces are public by
+default, as they are from the extension.
+
+`saved_by_us` is how a collection kept elsewhere (say, a folder of audited
+photos, each with an id like `WRD-0005`) is reconciled with the wardrobe: a
+piece with it was saved from here, under that id and from that image; a piece
+without it was added another way. `find_saved` answers the other direction,
+whether an id or an image has been saved yet.
+
+### Image sources
+
+Each item gives its image exactly one way. An item with none, or with more than
+one, is skipped with the reason; the rest of the batch goes on.
+
+- `image_url`: fetched as the extension fetches it (below).
+- `image_file`: an index (from 0) into the call's `image_files`, the files the
+  user attached in ChatGPT. The three save tools declare
+  `_meta["openai/fileParams"]: ["image_files"]`, so ChatGPT passes each
+  attachment there as `{download_url, file_id, mime_type, file_name}`. The
+  server downloads it with the same guards as an image URL: public addresses
+  only, 15 MB, the same timeouts. `download_url` is signed, so it is never
+  returned, recorded or logged; results name the file by its index, `file_id`
+  and `file_name`.
+- `image_base64`: the image itself, as plain base64 or a
+  `data:image/<type>;base64,` URI. Whitespace, missing padding and the
+  URL-safe alphabet are all fine. It is never returned, recorded or logged:
+  results say `"source": "base64"`, with the image's type, width, height,
+  bytes and sha256.
+
+Attached and base64 images must be JPEG, PNG or WebP, judged from the bytes; a
+data URI's or a file's stated type is ignored for what the bytes are, and
+anything else is refused with the reason. The size rules are a URL image's: at
+most 15 MB, over 200 px on the shorter side. URL images are checked as before.
+
+Base64 is for small images and for scripts that call the server directly. In
+a chat, an assistant cannot write out a photo of several megabytes as base64:
+it would have to type the whole thing out as text, and a long one gets cut off
+or garbled. Photos the user attaches in ChatGPT go through `image_files`, and
+nothing has to be typed out.
+
+Every item also takes an optional `external_id`: your own id for it, 1 to 64
+characters from `A-Z a-z 0-9 . _ : / -`, starting with a letter or digit. It is
+recorded with the save, returned in the item's result, and is a duplicate key
+(below).
+
+`dry_run` works for every source: it fetches, downloads or decodes the image,
+checks it, reports what would happen and saves nothing.
 
 ### The calls
 
@@ -44,19 +96,41 @@ Each save is the extension's single-item flow:
 
 1. `GET` the image with the extension's `Accept` header. It must be an image,
    not SVG, at most 15 MB, and more than 200 px on its shorter side (the
-   extension's own rule).
+   extension's own rule). An attached file is downloaded the same way, and
+   base64 is decoded instead.
 2. `POST /app/v1/bucket/image`, multipart, `resource_type` (`piece`,
    `wishlist` or `moodboard`) then `file` (named `blob`, with the image's
    type), which returns the stored `image_url`.
 3. `POST /app/v1/piece {image_url, shop_link}`, or
    `POST /app/v1/wishlists/items {folders, url, image_url}`, or
-   `PATCH /app/v1/moodboards/<id> {imagesToAdd}`.
+   `PATCH /app/v1/moodboards/<id> {imagesToAdd}`. A wardrobe item with no shop
+   link is sent as `{image_url}` alone, with no `shop_link` key; tried against
+   the real API (2026-12-30), Whering answers 201 and stores `shop_link: null`.
+   The extension always has one, so this is the one save that differs from it.
 
 Requests carry `Authorization: Bearer <Firebase ID token>` and the extension's
 JSON. They do not pretend to be a browser: there is no faked `Origin` or
 User-Agent. Image and product-page fetches send
 `User-Agent: wardrobe-mcp/<version> (+<this repo>)`. The extension's analytics
 events are not sent.
+
+### Reads from the web app
+
+`list_wardrobe` and `get_wardrobe_piece` make the calls Whering's web app
+(app.whering.co.uk) makes, exactly as it sends them:
+
+- `GET /app/v1/piece?page=<n>&limit=12&userId=<uid>&sort=<sort>&onlyFavourite=false&detailed=true&generateMetadata=true`,
+  then `&search=<text>` only when there is a search. The web app leaves out
+  empty filters, and Whering refuses them ("colours should not be empty"). The
+  sorts are `createdAt-desc` (the default), `createdAt-asc`, `wornCount-desc`,
+  `wornCount-asc`, `costPerWear-desc` and `costPerWear-asc`.
+- `GET /app/v1/piece/<id>?userId=<uid>`.
+
+Every field of a piece is treated as optional, and timestamps (seconds or
+milliseconds) are returned as ISO 8601. **The extension drift check does not
+cover these two calls**: they are not the extension's, so they are not in its
+fingerprint or `IMPLEMENTED_METHODS`. A change on Whering's side shows as failed
+reads in `wardrobe_whering_responses_total{class="client"}`.
 
 ### Safeguards
 
@@ -68,14 +142,30 @@ events are not sent.
 - **No repeats.** Every save is written to `DATA_DIR/ledger.jsonl` (appended
   and synced per entry; a damaged line stops startup instead of being
   skipped). An image saved before to the same place, matched by URL or by
-  its bytes' sha256, comes back `duplicate` unless `force`. Failed saves are
-  not counted, so they can be retried.
+  its bytes' sha256 (for every source), comes back `duplicate` unless
+  `force`. So does an `external_id` already saved to the same place, whatever
+  the image; it is checked before anything is fetched. `saved_before` says
+  when, the piece id, and what matched. Failed saves are not counted, so they
+  can be retried.
 - **One failure doesn't stop a batch.** A broken link does: a refused token
   stops the rest of the batch, and `whering_status` says to link again.
-- **Public internet only.** Image and page URLs must be `http(s)` on default
-  ports, without credentials. Every address they resolve to, and every
-  redirect hop, must be public. Private, loopback, link-local, CGNAT and
-  documentation ranges are refused. Run it behind an egress policy as well.
+- **Public internet only.** Image and page URLs, and attached files' download
+  URLs, must be `http(s)` on default ports, without credentials. Every
+  address they resolve to, and every redirect hop, must be public. Private,
+  loopback, link-local, CGNAT and documentation ranges are refused. Run it
+  behind an egress policy as well.
+- **Images and signed URLs stay in.** Base64 data and download URLs are not in
+  results, errors, the ledger, metrics labels or logs. A base64 or file save is
+  recorded by its hash (and the file's name). serde's message for a mistyped
+  argument quotes the value it could not read, so long quoted values are cut
+  from those errors. Logs never go finer than `debug`, whatever `RUST_LOG`
+  says: at `trace`, rmcp prints whole requests and responses, and the HTTP
+  libraries what they send.
+- **Bounded requests.** rmcp refuses an MCP request body over 4 MiB by
+  default; base64 images need more, so the limit is `MAX_REQUEST_BYTES`
+  (24 MiB by default, at most 64 MiB). The body is read only after the token
+  is checked. A request is held while its base64 is decoded, one item at a
+  time, and each item's text is freed once decoded.
 
 ## Linking an account
 
@@ -128,9 +218,10 @@ token.
 | `SAVES_PER_HOUR` | no | `60` | Hourly cap (1–1000) |
 | `SAVES_PER_DAY` | no | `150` | Daily cap (1–5000) |
 | `CALL_BUDGET_SECS` | no | `45` | Longest one tool call works (15–600) |
+| `MAX_REQUEST_BYTES` | no | `25165824` (24 MiB) | Largest MCP request body, in bytes (1048576–67108864, 1–64 MiB); base64 images ride in it |
 | `BIND_ADDR` | no | `0.0.0.0:8080` | Listen address |
 | `ALLOWED_HOSTS` | no | any | Comma-separated `Host` values to accept |
-| `RUST_LOG` | no | `info` | Log filter |
+| `RUST_LOG` | no | `info` | Log filter; never finer than `debug` |
 
 Metrics: `wardrobe_whering_responses_total{class}` (`ok`, `auth`, `client`,
 `server`, `transport`), `wardrobe_items_total{destination,status}`, and
@@ -182,7 +273,8 @@ What the fingerprint cannot see: module-level code the client reaches other
 than by a bare function call (a value read from a shared object, a wrapper
 around `fetch` outside the class), and code that builds a string at run time.
 A change there passes as identical, and would show up as failed saves
-(`wardrobe_whering_responses_total{class="client"}`) instead.
+(`wardrobe_whering_responses_total{class="client"}`) instead. Nor does it see
+the two web-app reads, which are not the extension's (above).
 
 (GitHub pauses scheduled workflows in a repository with no activity for 60
 days; re-enable `extension-drift` from the Actions tab.)
@@ -209,11 +301,13 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-Tests run against an in-process fake Whering (its API and the Firebase
-endpoints), a fake shop and a fake OIDC issuer with locally generated keys.
+Tests run against an in-process fake Whering (its API, the web app's piece
+reads and the Firebase endpoints), a fake shop (which also serves attached
+files from signed URLs) and a fake OIDC issuer with locally generated keys.
 Nothing talks to a real server. They check each request the way the extension
-sends it: method, path, query order, JSON bodies byte for byte, multipart part
-order, filename and type, and that no browser headers are faked. The
+(or the web app) sends it: method, path, query order, JSON bodies byte for
+byte, multipart part order, filename and type, and that no browser headers are
+faked. The
 fingerprint tests use a synthetic extension in `tests/fixtures/`. One more
 checks the pin against a real copy when you have one:
 

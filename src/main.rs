@@ -33,10 +33,12 @@ const USAGE: &str = "usage:
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
-        .with_writer(std::io::stderr)
-        .init();
+    use tracing_subscriber::util::SubscriberInitExt;
+    wardrobe_mcp::log_subscriber(
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        std::io::stderr,
+    )
+    .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         None | Some("serve") => serve().await.map(|()| ExitCode::SUCCESS),
@@ -211,7 +213,7 @@ async fn serve() -> anyhow::Result<()> {
         pages: PageReader::new(USER_AGENT),
     });
     let cancel = CancellationToken::new();
-    let router = wardrobe_mcp::http::router(app, verifier, &cfg.allowed_hosts, cancel.clone());
+    let router = wardrobe_mcp::http::router(app, verifier, &cfg.allowed_hosts, cfg.max_request_bytes, cancel.clone());
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
     tracing::info!(addr = %cfg.bind, extension = extension::pinned_version(), "wardrobe-mcp listening");
     let shutdown = cancel.clone();

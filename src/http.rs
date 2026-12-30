@@ -26,12 +26,20 @@ async fn metrics(State(app): State<Arc<App>>) -> impl IntoResponse {
 }
 
 /// Build the router. `allowed_hosts` empty means any `Host` header is accepted (every MCP request
-/// needs a valid token regardless).
-pub fn router(app: Arc<App>, verifier: Arc<Verifier>, allowed_hosts: &[String], cancel: CancellationToken) -> Router {
+/// needs a valid token regardless). `max_request_bytes` replaces rmcp's 4 MiB cap on an MCP
+/// request body, which base64 images can pass; the body is read only after the token is checked.
+pub fn router(
+    app: Arc<App>,
+    verifier: Arc<Verifier>,
+    allowed_hosts: &[String],
+    max_request_bytes: usize,
+    cancel: CancellationToken,
+) -> Router {
     let mut cfg = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
         .with_sse_keep_alive(None)
+        .with_max_request_body_bytes(max_request_bytes)
         .with_cancellation_token(cancel);
     cfg = if allowed_hosts.is_empty() {
         cfg.disable_allowed_hosts()

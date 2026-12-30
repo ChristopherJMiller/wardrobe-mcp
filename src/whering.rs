@@ -9,6 +9,14 @@
 //!
 //! Two of the extension's calls are left out on purpose: `piece/bulk` (`createPieces`), which the
 //! extension defines but never calls, and uploads by `url` or `base64`, which it never sends.
+//!
+//! One departure, tried against the real API (2026-12-30): `createPiece` may leave out
+//! `shop_link`. Whering answers 201 and stores `shop_link: null`.
+//!
+//! Two reads come from Whering's web app (app.whering.co.uk), not the extension, which has no way
+//! to list a wardrobe: [`Whering::list_pieces`] and [`Whering::get_piece`], with the query the web
+//! app sends. The extension's fingerprint does not cover them and the drift check cannot see a
+//! change to them; it would show as `wardrobe_whering_responses_total{class="client"}`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,6 +56,19 @@ pub struct Whering {
     session: Arc<Session>,
     metrics: Arc<Metrics>,
 }
+
+/// The web app's wardrobe page size.
+pub const WARDROBE_PAGE_SIZE: u32 = 12;
+
+/// The orders the web app offers for the wardrobe.
+pub const WARDROBE_SORTS: [&str; 6] = [
+    "createdAt-desc",
+    "createdAt-asc",
+    "wornCount-desc",
+    "wornCount-asc",
+    "costPerWear-desc",
+    "costPerWear-asc",
+];
 
 /// A page of a destination list, as Whering returns it.
 #[derive(Debug, Clone)]
@@ -208,7 +229,10 @@ impl Whering {
 
     /// `updateMoodboard`: `PATCH moodboards/{id} {imagesToAdd: [url]}`.
     pub async fn update_moodboard(&self, id: &str, image_url: &str) -> Result<Json, WheringError> {
-        let url = self.url(&format!("moodboards/{}", path_segment(id)?))?;
+        let url = self.url(&format!(
+            "moodboards/{}",
+            path_segment(id, "a moodboard id (use list_moodboards)")?
+        ))?;
         let req = self
             .http
             .patch(url)
@@ -241,19 +265,70 @@ impl Whering {
             .ok_or_else(|| WheringError::Unexpected("bucket/image returned no image_url".into()))
     }
 
-    /// `createPiece`: `POST piece {image_url, shop_link}`. Answers the new piece.
-    pub async fn create_piece(&self, image_url: &str, shop_link: &str) -> Result<Json, WheringError> {
-        let req = self.json_post("piece", json!({"image_url": image_url, "shop_link": shop_link}))?;
+    /// `createPiece`: `POST piece {image_url, shop_link}`, or `{image_url}` alone when there is no
+    /// shop link (see the module notes). Answers the new piece.
+    pub async fn create_piece(&self, image_url: &str, shop_link: Option<&str>) -> Result<Json, WheringError> {
+        let body = match shop_link {
+            Some(shop) => json!({"image_url": image_url, "shop_link": shop}),
+            None => json!({"image_url": image_url}),
+        };
+        let req = self.json_post("piece", body)?;
         self.send(req).await
+    }
+
+    /// The web app's wardrobe list (not an extension call):
+    /// `GET piece?page&limit=12&userId&sort&onlyFavourite=false&detailed=true&generateMetadata=true`,
+    /// then `&search` only when there is one. The web app leaves out empty filters; Whering refuses
+    /// them ("colours should not be empty"). Answers `{pieces, page, end, total, ...}`.
+    pub async fn list_pieces(&self, page: u32, sort: &str, search: Option<&str>) -> Result<Json, WheringError> {
+        if !WARDROBE_SORTS.contains(&sort) {
+            return Err(WheringError::Invalid(format!(
+                "sort must be one of {}",
+                WARDROBE_SORTS.join(", ")
+            )));
+        }
+        let uid = self.uid().await?;
+        let mut url = self.url("piece")?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("page", &page.to_string())
+                .append_pair("limit", &WARDROBE_PAGE_SIZE.to_string())
+                .append_pair("userId", &uid)
+                .append_pair("sort", sort)
+                .append_pair("onlyFavourite", "false")
+                .append_pair("detailed", "true")
+                .append_pair("generateMetadata", "true");
+            if let Some(s) = search.filter(|s| !s.is_empty()) {
+                q.append_pair("search", s);
+            }
+        }
+        let body = self.send(self.http.get(url)).await?;
+        if !body["pieces"].is_array() {
+            return Err(WheringError::Unexpected("piece returned no `pieces` list".into()));
+        }
+        Ok(body)
+    }
+
+    /// The web app's single piece (not an extension call): `GET piece/{id}?userId`.
+    pub async fn get_piece(&self, id: &str) -> Result<Json, WheringError> {
+        let uid = self.uid().await?;
+        let mut url = self.url(&format!(
+            "piece/{}",
+            path_segment(id, "a piece id (use list_wardrobe)")?
+        ))?;
+        url.query_pairs_mut().append_pair("userId", &uid);
+        let body = self.send(self.http.get(url)).await?;
+        if !body.is_object() {
+            return Err(WheringError::Unexpected("piece/{id} returned no piece".into()));
+        }
+        Ok(body)
     }
 }
 
-/// A moodboard id as one path segment.
-fn path_segment(id: &str) -> Result<&str, WheringError> {
+/// An id as one path segment. The refusal names what was expected, never what was given.
+fn path_segment<'a>(id: &'a str, what: &str) -> Result<&'a str, WheringError> {
     if id.is_empty() || id.len() > 128 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        return Err(WheringError::Invalid(format!(
-            "{id:?} is not a moodboard id (use list_moodboards)"
-        )));
+        return Err(WheringError::Invalid(format!("that is not {what}")));
     }
     Ok(id)
 }

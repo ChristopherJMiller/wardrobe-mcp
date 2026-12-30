@@ -122,7 +122,7 @@ async fn writes_match_the_extension() {
         .await
         .unwrap();
     assert!(img.starts_with("https://firebasestorage.example/"));
-    let piece = c.create_piece(&img, "https://shop.example/p?c=1").await.unwrap();
+    let piece = c.create_piece(&img, Some("https://shop.example/p?c=1")).await.unwrap();
     assert_eq!(piece["privacy"], "public");
     c.create_wishlist_folder("Summer").await.unwrap();
     c.create_wishlist_item("Summer", "https://shop.example/p", &img)
@@ -195,7 +195,10 @@ async fn errors_carry_whering_s_message() {
     let w = FakeWhering::start().await;
     let c = w.whering();
     w.state.lock().unwrap().fail_next = Some((422, "Invalid image".into()));
-    let err = c.create_piece("https://x/y.png", "https://shop/p").await.unwrap_err();
+    let err = c
+        .create_piece("https://x/y.png", Some("https://shop/p"))
+        .await
+        .unwrap_err();
     assert_eq!(
         err,
         WheringError::Api {
@@ -206,4 +209,92 @@ async fn errors_carry_whering_s_message() {
     let err = c.update_moodboard("../users/x", "https://x/y.png").await.unwrap_err();
     assert!(matches!(err, WheringError::Invalid(_)));
     assert!(!w.writes().iter().any(|s| s.method == "PATCH"));
+    let err = c.get_piece("../users/x").await.unwrap_err();
+    assert!(
+        matches!(&err, WheringError::Invalid(m) if !m.contains("users")),
+        "{err}"
+    );
+    let err = c.list_pieces(0, "price-desc", None).await.unwrap_err();
+    assert!(matches!(err, WheringError::Invalid(_)));
+    assert!(w.api_log().iter().all(|s| s.method != "GET"));
+    // A piece Whering does not have.
+    let err = c.get_piece("nope").await.unwrap_err();
+    assert!(matches!(err, WheringError::Api { status: 404, .. }), "{err}");
+}
+
+#[tokio::test]
+async fn a_piece_without_a_shop_link() {
+    let w = FakeWhering::start().await;
+    let c = w.whering();
+    let img = c
+        .upload_single_image(Destination::Wardrobe, png(400, 533, "x"), "image/png")
+        .await
+        .unwrap();
+    let piece = c.create_piece(&img, None).await.unwrap();
+    assert_eq!(piece["shop_link"], serde_json::Value::Null);
+    let writes = w.writes();
+    // No shop_link key at all, not "shop_link": null or "".
+    assert_eq!(writes[1].body, format!(r#"{{"image_url":"{img}"}}"#));
+    assert_eq!(writes[1].content_type.as_deref(), Some("application/json"));
+}
+
+#[tokio::test]
+async fn wardrobe_reads_match_the_web_app() {
+    let w = FakeWhering::start().await;
+    for i in 0..14 {
+        w.add_piece(piece(
+            &format!("hand{i}"),
+            1_767_052_800_000 + i,
+            &format!("https://firebasestorage.example/o/h{i}.png"),
+            serde_json::Value::Null,
+        ));
+    }
+    let c = w.whering();
+    let p0 = c.list_pieces(0, "createdAt-desc", None).await.unwrap();
+    assert_eq!(p0["pieces"].as_array().unwrap().len(), 12);
+    assert_eq!(p0["pieces"][0]["id"], "hand13");
+    assert_eq!(p0["end"], false);
+    let p1 = c.list_pieces(1, "createdAt-asc", Some("")).await.unwrap();
+    assert_eq!(p1["pieces"].as_array().unwrap().len(), 2);
+    c.list_pieces(0, "wornCount-desc", Some("white tee & co"))
+        .await
+        .unwrap();
+    let one = c.get_piece("hand3").await.unwrap();
+    assert_eq!(one["image_url"], "https://firebasestorage.example/o/h3.png");
+
+    let api = w.api_log();
+    let reads: Vec<(&str, &str, Option<&str>)> = api
+        .iter()
+        .map(|s| (s.method.as_str(), s.path.as_str(), s.query.as_deref()))
+        .collect();
+    let common = "onlyFavourite=false&detailed=true&generateMetadata=true";
+    assert_eq!(
+        reads,
+        vec![
+            (
+                "GET",
+                "app/v1/piece",
+                Some(&*format!("page=0&limit=12&userId={UID}&sort=createdAt-desc&{common}"))
+            ),
+            // An empty search is left out, as the web app leaves out empty filters.
+            (
+                "GET",
+                "app/v1/piece",
+                Some(&*format!("page=1&limit=12&userId={UID}&sort=createdAt-asc&{common}"))
+            ),
+            (
+                "GET",
+                "app/v1/piece",
+                Some(&*format!(
+                    "page=0&limit=12&userId={UID}&sort=wornCount-desc&{common}&search=white+tee+%26+co"
+                ))
+            ),
+            ("GET", "app/v1/piece/hand3", Some(&*format!("userId={UID}"))),
+        ]
+    );
+    for s in &api {
+        assert!(bearer(s), "{s:?}");
+        assert_eq!((s.origin.as_deref(), s.user_agent.as_deref()), (None, None));
+        assert_eq!(s.body, "");
+    }
 }

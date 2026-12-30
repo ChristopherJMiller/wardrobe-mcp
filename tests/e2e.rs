@@ -9,6 +9,7 @@ use common::*;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use wardrobe_mcp::auth::{AllowList, Verifier};
+use wardrobe_mcp::config::DEFAULT_MAX_REQUEST_BYTES;
 use wardrobe_mcp::images::ImageFetcher;
 use wardrobe_mcp::ledger::Ledger;
 use wardrobe_mcp::metrics::Metrics;
@@ -26,10 +27,14 @@ struct Running {
     w: FakeWhering,
     shop: FakeShop,
     _emails: tempfile::NamedTempFile,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 async fn start() -> Running {
+    start_with(DEFAULT_MAX_REQUEST_BYTES).await
+}
+
+async fn start_with(max_request_bytes: usize) -> Running {
     let iss = FakeIssuer::start().await;
     let w = FakeWhering::start().await;
     let shop = FakeShop::start().await;
@@ -53,7 +58,7 @@ async fn start() -> Running {
         saver,
         pages: PageReader::for_tests(),
     });
-    let router = wardrobe_mcp::http::router(app, verifier, &[], CancellationToken::new());
+    let router = wardrobe_mcp::http::router(app, verifier, &[], max_request_bytes, CancellationToken::new());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -63,7 +68,7 @@ async fn start() -> Running {
         w,
         shop,
         _emails: emails,
-        _dir: dir,
+        dir,
     }
 }
 
@@ -149,13 +154,17 @@ async fn tools_and_their_annotations() {
             "create_moodboard",
             "create_wishlist_folder",
             "find_product_images",
+            "find_saved",
+            "get_wardrobe_piece",
             "list_moodboards",
+            "list_wardrobe",
             "list_wishlist_folders",
             "save_to_wardrobe",
             "save_to_wishlist",
             "whering_status",
         ]
     );
+    let savers = ["save_to_wardrobe", "save_to_wishlist", "add_to_moodboard"];
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
         let read_only = [
@@ -163,6 +172,9 @@ async fn tools_and_their_annotations() {
             "find_product_images",
             "list_moodboards",
             "list_wishlist_folders",
+            "list_wardrobe",
+            "get_wardrobe_piece",
+            "find_saved",
         ]
         .contains(&name);
         assert_eq!(tool["annotations"]["readOnlyHint"], json!(read_only), "{tool}");
@@ -170,6 +182,53 @@ async fn tools_and_their_annotations() {
         if !read_only {
             assert_eq!(tool["annotations"]["destructiveHint"], json!(false), "{tool}");
         }
+        if !savers.contains(&name) {
+            assert!(tool.get("_meta").is_none(), "{tool}");
+            continue;
+        }
+
+        // ChatGPT passes attached files in image_files: a top-level array of file objects.
+        assert_eq!(tool["_meta"], json!({"openai/fileParams": ["image_files"]}), "{tool}");
+        let schema = &tool["inputSchema"];
+        let files = &schema["properties"]["image_files"];
+        assert_eq!(files["type"], json!("array"), "{schema}");
+        let item = &files["items"];
+        let file = match item["$ref"].as_str() {
+            Some(r) => &schema["$defs"][r.trim_start_matches("#/$defs/")],
+            None => item,
+        };
+        assert_eq!(
+            file,
+            &json!({
+                "type": "object",
+                "description": "A file the user attached, as ChatGPT passes it.",
+                "properties": {
+                    "download_url": {"type": "string", "description": "A temporary URL to download the file from."},
+                    "file_id": {"type": "string"},
+                    "mime_type": {"type": "string"},
+                    "file_name": {"type": "string"},
+                },
+                "required": ["download_url", "file_id"],
+            }),
+            "{schema}"
+        );
+        assert!(!schema["required"].as_array().unwrap().contains(&json!("image_files")));
+        // Each item takes one of three sources.
+        let item_ref = schema["properties"]["items"]["items"]["$ref"].as_str().unwrap();
+        let item_schema = &schema["$defs"][item_ref.trim_start_matches("#/$defs/")];
+        for k in ["image_url", "image_base64", "image_file", "external_id"] {
+            assert!(
+                item_schema["properties"].get(k).is_some(),
+                "{name}: {k} in {item_schema}"
+            );
+        }
+        // The wardrobe needs no shop link; a wishlist does.
+        let required = item_schema["required"].as_array().cloned().unwrap_or_default();
+        assert_eq!(
+            required.contains(&json!("shop_link")),
+            name == "save_to_wishlist",
+            "{item_schema}"
+        );
     }
 }
 
@@ -286,4 +345,335 @@ async fn a_save_on_a_broken_link_shows_in_metrics() {
     assert_eq!(structured(&resp)["results"][0]["status"], json!("failed"));
     let m = metrics().await;
     assert!(m.contains("wardrobe_link_ok 0"), "{m}");
+}
+
+fn ledger_text(r: &Running) -> String {
+    std::fs::read_to_string(r.dir.path().join("ledger.jsonl")).unwrap()
+}
+
+/// A tool error's text.
+fn tool_error(resp: &Value) -> String {
+    assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
+    resp["result"]["content"][0]["text"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn base64_and_attached_files_are_never_said_back() {
+    let r = start().await;
+    let t = r.iss.token(OWNER, CLIENT);
+    initialize(&r, &t).await;
+    let good = b64(&noisy(png(400, 533, "good"), 4000));
+    let gif_data = b64(&noisy(gif(400, 400), 4000));
+    let small = b64(&noisy(png(120, 900, "small"), 4000));
+    let garbled = format!("{}!{}", &good[..2000], &good[2000..]);
+    let file = r
+        .shop
+        .file("IMG_2041.jpg", "image/png", noisy(jpeg(1600, 1200, "f"), 4000));
+    let args = json!({
+        "items": [
+            {"image_base64": good, "external_id": "WRD-0042"},
+            {"image_base64": format!("data:image/png;base64,{gif_data}")},
+            {"image_base64": small},
+            {"image_base64": garbled},
+            {"image_file": 0, "shop_link": r.shop.page()},
+            {"image_file": 1},
+        ],
+        "image_files": [file],
+    });
+    let (status, resp) = rpc(&r, Some(&t), call("save_to_wardrobe", args)).await;
+    assert_eq!(status, 200);
+    let out = structured(&resp);
+    let statuses: Vec<&str> = out["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        statuses,
+        ["saved", "skipped", "skipped", "skipped", "saved", "skipped"],
+        "{out}"
+    );
+    let first = &out["results"][0];
+    assert_eq!(first["source"], json!("base64"));
+    assert_eq!(first["external_id"], json!("WRD-0042"));
+    assert!(first["id"].as_str().is_some_and(|id| id.starts_with('p')), "{first}");
+    assert_eq!(first["image"]["content_type"], json!("image/png"));
+    assert_eq!(
+        (first["image"]["width"].clone(), first["image"]["height"].clone()),
+        (json!(400), json!(533))
+    );
+    assert_eq!(first["image"]["sha256"].as_str().unwrap().len(), 64);
+    assert!(first["image"]["bytes"].as_u64().unwrap() > 4000);
+    let from_file = &out["results"][4];
+    assert_eq!(from_file["source"], json!("file"));
+    assert_eq!(
+        from_file["file"],
+        json!({"index": 0, "file_id": "file_IMG_2041.jpg", "file_name": "IMG_2041.jpg"})
+    );
+    assert_eq!(from_file["image"]["content_type"], json!("image/jpeg"));
+    assert!(from_file["id"].is_string());
+    assert!(out["results"][5]["reason"].as_str().unwrap().contains("out of range"));
+
+    // The whole answer, every reason included, holds no stretch of the data or the signed URL.
+    let said = resp.to_string();
+    for data in [&good, &gif_data, &small, &garbled] {
+        assert!(!shares_40_chars(&said, data));
+        assert!(!shares_40_chars(&ledger_text(&r), data));
+    }
+    assert!(!said.contains(FILE_SIG) && !said.contains("/files/"), "{said}");
+    assert!(!ledger_text(&r).contains(FILE_SIG));
+}
+
+#[tokio::test]
+async fn a_request_well_over_4_mib_is_accepted() {
+    let r = start().await;
+    let t = r.iss.token(OWNER, CLIENT);
+    initialize(&r, &t).await;
+    // Over 9 MiB of JSON: two images of 3.6 MB, as base64.
+    let items: Vec<Value> = ["a", "b"]
+        .iter()
+        .map(|tag| json!({"image_base64": b64(&noisy(png(3000, 4000, tag), 3_600_000))}))
+        .collect();
+    let args = json!({"items": items, "dry_run": true});
+    assert!(args.to_string().len() > 9 * 1024 * 1024);
+    let (status, resp) = rpc(&r, Some(&t), call("save_to_wardrobe", args)).await;
+    assert_eq!(status, 200, "{resp}");
+    let out = structured(&resp);
+    assert_eq!(out["counts"]["would_save"], json!(2), "{out}");
+    assert!(r.w.writes().is_empty());
+
+    // The limit is the configured one. Just over 1 MiB to a server set to 1 MiB is refused: 413,
+    // or the connection closed, when the client is still sending as the refusal goes out.
+    let small = start_with(1024 * 1024).await;
+    let t = small.iss.token(OWNER, CLIENT);
+    initialize(&small, &t).await;
+    let args = json!({"items": [{"image_base64": b64(&noisy(png(800, 800, "c"), 850_000))}], "dry_run": true});
+    let sent = reqwest::Client::new()
+        .post(format!("{}/mcp", small.url))
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", V)
+        .bearer_auth(&t)
+        .json(&call("save_to_wardrobe", args))
+        .send()
+        .await;
+    match sent {
+        Ok(resp) => assert_eq!(resp.status().as_u16(), 413),
+        Err(e) => assert!(!e.is_timeout(), "{e}"),
+    }
+}
+
+#[tokio::test]
+async fn mistyped_arguments_do_not_echo_base64() {
+    let r = start().await;
+    let t = r.iss.token(OWNER, CLIENT);
+    initialize(&r, &t).await;
+    let data = b64(&noisy(png(400, 400, "x"), 3000));
+    for args in [
+        json!({"items": [{"image_file": data}]}),
+        json!({"items": data}),
+        json!({"items": [{"image_base64": data}], "image_files": data}),
+    ] {
+        let (_, resp) = rpc(&r, Some(&t), call("save_to_wardrobe", args)).await;
+        let text = tool_error(&resp);
+        assert!(text.contains("invalid type"), "{text}");
+        assert!(!shares_40_chars(&resp.to_string(), &data), "{text}");
+    }
+    let (_, resp) = rpc(&r, Some(&t), call("find_saved", json!({"sha256s": data}))).await;
+    assert!(!shares_40_chars(&tool_error(&resp), &data));
+    assert!(r.w.api_log().is_empty());
+}
+
+#[tokio::test]
+async fn the_wardrobe_list_marks_what_this_server_saved() {
+    let r = start().await;
+    let t = r.iss.token(OWNER, CLIENT);
+    initialize(&r, &t).await;
+    // Added by hand, a day earlier: no record here.
+    r.w.add_piece(json!({
+        "id": "hand1", "created_at": 1_767_052_800, "image_url": "https://firebasestorage.example/o/h.png",
+        "nobg_image_url": "https://firebasestorage.example/o/h-nobg.png", "archived": false,
+        "tax": "jeans", "brand": {"name": "Levi's"}, "colours": [{"name": "Blue"}, "indigo"],
+        "shop_link": "https://shop.example/jeans", "privacy": "private", "is_favorite": true,
+        "size": "W32 L32", "season": ["autumn", "winter"], "worn_count": 12, "price": 90,
+        "care_details": "cold wash", "comments": "favourite pair",
+    }));
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call(
+            "save_to_wardrobe",
+            json!({"items": [{"image_base64": b64(&png(400, 533, "ours")), "external_id": "WRD-0042"}]}),
+        ),
+    )
+    .await;
+    let saved = structured(&resp)["results"][0].clone();
+    let id = saved["id"].as_str().unwrap().to_string();
+    let sha = saved["image"]["sha256"].as_str().unwrap().to_string();
+    r.w.clear_log();
+
+    let (_, resp) = rpc(&r, Some(&t), call("list_wardrobe", json!({}))).await;
+    let page = structured(&resp);
+    assert_eq!(
+        (page["page"].clone(), page["end"].clone(), page["total"].clone()),
+        (json!(0), json!(true), json!(2))
+    );
+    assert_eq!(
+        (page["archived_total"].clone(), page["unarchived_total"].clone()),
+        (json!(0), json!(2))
+    );
+    let pieces = page["pieces"].as_array().unwrap();
+    // Newest first: ours, then the one added by hand.
+    assert_eq!(pieces[0]["id"], json!(id));
+    assert_eq!(pieces[0]["saved_by_us"]["external_id"], json!("WRD-0042"));
+    assert_eq!(pieces[0]["saved_by_us"]["sha256"], json!(sha));
+    assert!(pieces[0]["saved_by_us"]["saved_at"].is_string());
+    assert_eq!(pieces[0]["shop_link"], Value::Null);
+    // No background-free image yet: the cropped one.
+    assert!(pieces[0]["image"].as_str().unwrap().ends_with("-cropped.png"));
+    assert!(pieces[0]["created_at"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(
+        pieces[1],
+        json!({
+            "id": "hand1", "category": "jeans", "image": "https://firebasestorage.example/o/h-nobg.png",
+            "created_at": "2025-12-30T00:00:00Z", "archived": false, "brand": "Levi's",
+            "shop_link": "https://shop.example/jeans", "colours": ["Blue", "indigo"], "is_favorite": true,
+            "privacy": "private",
+        })
+    );
+
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call(
+            "list_wardrobe",
+            json!({"page": 1, "sort": "wornCount-asc", "search": "  levi's jeans "}),
+        ),
+    )
+    .await;
+    assert_eq!(structured(&resp)["pieces"], json!([]));
+    let (_, resp) = rpc(&r, Some(&t), call("list_wardrobe", json!({"sort": "price-desc"}))).await;
+    assert!(tool_error(&resp).contains("unknown variant"));
+    let (_, resp) = rpc(&r, Some(&t), call("list_wardrobe", json!({"search": "x".repeat(101)}))).await;
+    assert!(tool_error(&resp).contains("at most 100"));
+
+    let (_, resp) = rpc(&r, Some(&t), call("get_wardrobe_piece", json!({"id": "hand1"}))).await;
+    let one = structured(&resp);
+    assert_eq!(one["size"], json!("W32 L32"));
+    assert_eq!(one["season"], json!(["autumn", "winter"]));
+    assert_eq!(
+        (one["worn_count"].clone(), one["price"].clone()),
+        (json!(12), json!(90))
+    );
+    assert_eq!(
+        (one["care_details"].clone(), one["comments"].clone()),
+        (json!("cold wash"), json!("favourite pair"))
+    );
+    assert!(one.get("saved_by_us").is_none());
+    let (_, resp) = rpc(&r, Some(&t), call("get_wardrobe_piece", json!({"id": id}))).await;
+    assert_eq!(structured(&resp)["saved_by_us"]["external_id"], json!("WRD-0042"));
+    let (_, resp) = rpc(&r, Some(&t), call("get_wardrobe_piece", json!({"id": "../users/x"}))).await;
+    assert!(!tool_error(&resp).contains("users"));
+    let (_, resp) = rpc(&r, Some(&t), call("get_wardrobe_piece", json!({"id": "gone"}))).await;
+    assert!(tool_error(&resp).contains("404"));
+
+    // Exactly the web app's calls.
+    let common = "onlyFavourite=false&detailed=true&generateMetadata=true";
+    let queries: Vec<(String, Option<String>)> = r.w.api_log().into_iter().map(|s| (s.path, s.query)).collect();
+    assert_eq!(
+        queries,
+        vec![
+            (
+                "app/v1/piece".to_string(),
+                Some(format!("page=0&limit=12&userId={UID}&sort=createdAt-desc&{common}"))
+            ),
+            (
+                "app/v1/piece".to_string(),
+                Some(format!(
+                    "page=1&limit=12&userId={UID}&sort=wornCount-asc&{common}&search=levi%27s+jeans"
+                ))
+            ),
+            ("app/v1/piece/hand1".to_string(), Some(format!("userId={UID}"))),
+            (format!("app/v1/piece/{id}"), Some(format!("userId={UID}"))),
+            ("app/v1/piece/gone".to_string(), Some(format!("userId={UID}"))),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn find_saved_reads_the_ledger_only() {
+    let r = start().await;
+    let t = r.iss.token(OWNER, CLIENT);
+    initialize(&r, &t).await;
+    r.w.state.lock().unwrap().folders.push("Summer".into());
+    let img = png(400, 400, "both");
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call(
+            "save_to_wardrobe",
+            json!({"items": [{"image_base64": b64(&img), "external_id": "WRD-0005"}]}),
+        ),
+    )
+    .await;
+    let saved = structured(&resp)["results"][0].clone();
+    let sha = saved["image"]["sha256"].as_str().unwrap().to_string();
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call(
+            "save_to_wishlist",
+            json!({"folder": "Summer", "items": [{"image_base64": b64(&img), "shop_link": r.shop.page()}]}),
+        ),
+    )
+    .await;
+    assert_eq!(structured(&resp)["results"][0]["status"], json!("saved"));
+    r.w.clear_log();
+
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call(
+            "find_saved",
+            json!({"external_ids": ["WRD-0005", "WRD-9999"], "sha256s": [sha.to_uppercase(), "0".repeat(64)]}),
+        ),
+    )
+    .await;
+    let found = structured(&resp);
+    assert_eq!(
+        found["external_ids"][0],
+        json!({"external_id": "WRD-0005", "found": true, "saves": [{
+            "destination": "wardrobe", "target": null, "id": saved["id"], "saved_at": found["external_ids"][0]["saves"][0]["saved_at"],
+            "external_id": "WRD-0005", "sha256": sha,
+        }]})
+    );
+    assert_eq!(
+        found["external_ids"][1],
+        json!({"external_id": "WRD-9999", "found": false, "saves": []})
+    );
+    // The same bytes in two places, newest first.
+    let by_sha = &found["sha256s"][0];
+    assert_eq!(by_sha["sha256"], json!(sha));
+    let places: Vec<(Value, Value)> = by_sha["saves"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["destination"].clone(), s["target"].clone()))
+        .collect();
+    assert_eq!(
+        places,
+        vec![(json!("wishlist"), json!("Summer")), (json!("wardrobe"), Value::Null)]
+    );
+    assert_eq!(found["sha256s"][1]["found"], json!(false));
+    assert!(r.w.log().is_empty(), "find_saved made a call");
+
+    for (args, says) in [
+        (json!({}), "give external_ids"),
+        (json!({"external_ids": ["bad id"]}), "external_ids[0]"),
+        (json!({"sha256s": ["abc"]}), "sha256s[0]"),
+        (json!({"external_ids": vec!["WRD-1"; 101]}), "at most 100"),
+    ] {
+        let (_, resp) = rpc(&r, Some(&t), call("find_saved", args)).await;
+        assert!(tool_error(&resp).contains(says), "{resp}");
+    }
 }
