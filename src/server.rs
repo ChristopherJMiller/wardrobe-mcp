@@ -177,7 +177,7 @@ impl WardrobeServer {
                     "linked": true,
                     "first_name": p["first_name"],
                     "saves": caps,
-                    "matches_extension_version": extension::EXTENSION_VERSION,
+                    "matches_extension_version": extension::pinned_version(),
                 }))
             }
             Err(e) => {
@@ -188,7 +188,7 @@ impl WardrobeServer {
                     "linked": false,
                     "problem": e.to_string(),
                     "saves": caps,
-                    "matches_extension_version": extension::EXTENSION_VERSION,
+                    "matches_extension_version": extension::pinned_version(),
                 }))
             }
         }

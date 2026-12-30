@@ -9,7 +9,7 @@ use tracing_subscriber::EnvFilter;
 use wardrobe_mcp::auth::{AllowList, Verifier};
 use wardrobe_mcp::config::Config;
 use wardrobe_mcp::extension;
-use wardrobe_mcp::fingerprint::{ExtensionFiles, Fingerprint};
+use wardrobe_mcp::fingerprint::{Drift, ExtensionFiles, Fingerprint};
 use wardrobe_mcp::firebase::{self, Endpoints, Session};
 use wardrobe_mcp::images::ImageFetcher;
 use wardrobe_mcp::ledger::Ledger;
@@ -27,7 +27,9 @@ const USAGE: &str = "usage:
   wardrobe-mcp fingerprint (--crx F | --dir D)
                                              print the extension's API fingerprint
   wardrobe-mcp extension-check --pin FILE (--crx F | --dir D)
-                                             exit 1 if the extension's fingerprint differs from FILE";
+                                             compare with FILE: exit 0 if the same, 3 if it differs only
+                                             outside the calls this server makes, 1 if it changes them
+  wardrobe-mcp unpack --crx F --out D        unpack an extension package, to read it as text";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -41,6 +43,7 @@ async fn main() -> ExitCode {
         Some("link") => link(&args[1..]).await,
         Some("fingerprint") => fingerprint(&args[1..]),
         Some("extension-check") => extension_check(&args[1..]),
+        Some("unpack") => unpack(&args[1..]),
         Some("-h" | "--help" | "help") => {
             println!("{USAGE}");
             Ok(ExitCode::SUCCESS)
@@ -81,27 +84,57 @@ fn fingerprint(args: &[String]) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn unpack(args: &[String]) -> anyhow::Result<ExitCode> {
+    let (Some(crx), Some(out)) = (flag(args, "--crx"), flag(args, "--out")) else {
+        anyhow::bail!("give --crx FILE and --out DIR\n{USAGE}");
+    };
+    let bytes = std::fs::read(crx).map_err(|e| anyhow::anyhow!("{crx}: {e}"))?;
+    let n = wardrobe_mcp::fingerprint::unpack_crx(&bytes, Path::new(out)).map_err(anyhow::Error::msg)?;
+    println!("unpacked {n} files into {out}");
+    Ok(ExitCode::SUCCESS)
+}
+
 fn extension_check(args: &[String]) -> anyhow::Result<ExitCode> {
     let pin_path = flag(args, "--pin").ok_or_else(|| anyhow::anyhow!("--pin FILE is required\n{USAGE}"))?;
     let pinned: Fingerprint =
         serde_json::from_str(&std::fs::read_to_string(pin_path).map_err(|e| anyhow::anyhow!("{pin_path}: {e}"))?)?;
     let live = Fingerprint::extract(&extension_files(args)?).map_err(anyhow::Error::msg)?;
-    let diff = pinned.diff(&live);
-    if diff.is_empty() {
-        println!(
-            "extension {}: its API client matches what wardrobe-mcp implements",
-            live.version
-        );
-        return Ok(ExitCode::SUCCESS);
+    let print = |lines: &[String]| {
+        for line in lines {
+            println!("  {line}");
+        }
+    };
+    match pinned.drift(&live, extension::IMPLEMENTED_METHODS) {
+        Drift::None => {
+            println!(
+                "extension {}: its API client matches what wardrobe-mcp implements",
+                live.version
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Drift::Outside(all) => {
+            println!(
+                "extension {} differs from the pinned {} only outside the calls wardrobe-mcp makes; \
+                 the pin can be regenerated as is:",
+                live.version, pinned.version
+            );
+            print(&all);
+            Ok(ExitCode::from(3))
+        }
+        Drift::Implemented { surface, all } => {
+            println!(
+                "extension {} changes calls wardrobe-mcp makes (pinned {}). Follow each change in the \
+                 client and its tests before re-pinning:",
+                live.version, pinned.version
+            );
+            print(&surface);
+            if all.len() > surface.len() {
+                println!("Everything that differs:");
+                print(&all);
+            }
+            Ok(ExitCode::from(1))
+        }
     }
-    println!(
-        "extension {} differs from the pinned {}. Check each change against src/whering.rs before re-pinning:",
-        live.version, pinned.version
-    );
-    for line in diff {
-        println!("  {line}");
-    }
-    Ok(ExitCode::from(1))
 }
 
 async fn link(args: &[String]) -> anyhow::Result<ExitCode> {
@@ -180,7 +213,7 @@ async fn serve() -> anyhow::Result<()> {
     let cancel = CancellationToken::new();
     let router = wardrobe_mcp::http::router(app, verifier, &cfg.allowed_hosts, cancel.clone());
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
-    tracing::info!(addr = %cfg.bind, extension = extension::EXTENSION_VERSION, "wardrobe-mcp listening");
+    tracing::info!(addr = %cfg.bind, extension = extension::pinned_version(), "wardrobe-mcp listening");
     let shutdown = cancel.clone();
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {

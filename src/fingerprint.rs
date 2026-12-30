@@ -7,6 +7,11 @@
 //! same fingerprint; a change to an endpoint, a body field or a method does not.
 //!
 //! `extension/fingerprint.json` pins the fingerprint of the version this server implements.
+//!
+//! A difference is sorted into one of two kinds (see [`Fingerprint::drift`]). Either it
+//! touches the *surface* this server implements: the literal values and the client methods in
+//! [`IMPLEMENTED_METHODS`](crate::extension::IMPLEMENTED_METHODS), with their call sites. Or it
+//! touches only the rest: the version, and methods the server does not mirror.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -26,10 +31,11 @@ pub struct Fingerprint {
     pub firebase: BTreeMap<String, String>,
     /// The API client class's methods, in order.
     pub client_methods: Vec<String>,
-    /// Every string and template literal in the class (`${}` marks an expression).
-    pub client_strings: BTreeSet<String>,
-    /// Every object key written in the class.
-    pub client_keys: BTreeSet<String>,
+    /// Per method of the client class: the string and template literals (`${}` marks an
+    /// expression) and the object keys written in it, parameters included. Two methods of one
+    /// name (static and instance) share an entry; anything in the class body outside a method is
+    /// under [`CLASS_BODY`].
+    pub methods: BTreeMap<String, MethodPrint>,
     /// For each client method, the key sets of the object literals it is called with.
     pub call_sites: BTreeMap<String, BTreeSet<Vec<String>>>,
     /// The `Accept` header of the image fetch.
@@ -38,6 +44,34 @@ pub struct Fingerprint {
     pub min_image_side: u32,
     /// The `limit` the destination lists are fetched with.
     pub list_page_size: u32,
+}
+
+/// The key in [`Fingerprint::methods`] for what the class body holds outside its methods.
+pub const CLASS_BODY: &str = "(class body)";
+
+/// What one client method's code holds, besides its local names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MethodPrint {
+    pub strings: BTreeSet<String>,
+    pub keys: BTreeSet<String>,
+    /// The same, from the module-level functions the method calls by bare name (`...$t(e)`):
+    /// the JSON body and its `Content-Type` are set in one of those.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub helper_strings: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub helper_keys: BTreeSet<String>,
+}
+
+/// How a published extension differs from the pin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Drift {
+    /// Identical.
+    None,
+    /// Only outside what this server implements, such as the version or an unmirrored
+    /// method: the pin can be regenerated without changing the client.
+    Outside(Vec<String>),
+    /// In a call this server makes: the client has to follow, by hand.
+    Implemented { surface: Vec<String>, all: Vec<String> },
 }
 
 /// The extension's files that matter: the manifest, the service worker and the content scripts.
@@ -91,6 +125,45 @@ impl ExtensionFiles {
             content,
         })
     }
+}
+
+/// Unpacks a CRX (or plain zip) into `out`, for reading as text. Entries must stay inside `out`;
+/// at most 5000 files and 100 MB in all. Returns how many files were written.
+pub fn unpack_crx(bytes: &[u8], out: &Path) -> Result<usize, String> {
+    const MAX_FILES: usize = 5000;
+    const MAX_BYTES: u64 = 100 * 1024 * 1024;
+    let zip = crx_zip(bytes)?;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip)).map_err(|e| format!("crx zip: {e}"))?;
+    if archive.len() > MAX_FILES {
+        return Err(format!("{} entries; at most {MAX_FILES}", archive.len()));
+    }
+    let (mut files, mut total) = (0usize, 0u64);
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| format!("crx entry {i}: {e}"))?;
+        let rel = entry
+            .enclosed_name()
+            .ok_or_else(|| format!("{:?} would land outside the output directory", entry.name()))?;
+        let dest = out.join(rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let mut data = Vec::new();
+        (&mut entry)
+            .take(MAX_BYTES + 1 - total)
+            .read_to_end(&mut data)
+            .map_err(|e| format!("{}: {e}", dest.display()))?;
+        total += data.len() as u64;
+        if total > MAX_BYTES {
+            return Err(format!("more than {MAX_BYTES} bytes unpacked"));
+        }
+        std::fs::write(&dest, &data).map_err(|e| format!("{}: {e}", dest.display()))?;
+        files += 1;
+    }
+    Ok(files)
 }
 
 /// The zip inside a CRX package.
@@ -168,8 +241,7 @@ impl Fingerprint {
             api_base,
             firebase,
             client_methods: class.methods,
-            client_strings: class.strings,
-            client_keys: class.keys,
+            methods: class.prints,
             call_sites,
             image_accept,
             min_image_side,
@@ -177,46 +249,98 @@ impl Fingerprint {
         })
     }
 
-    /// The differences from `other`, one line per changed field. Empty means identical.
+    /// The differences from `self` (the pin) to `other`, one line per changed value, with its
+    /// path (`methods.createPiece.strings: removed […], added […]`). Empty means identical.
     pub fn diff(&self, other: &Fingerprint) -> Vec<String> {
         let a = serde_json::to_value(self).unwrap_or_default();
         let b = serde_json::to_value(other).unwrap_or_default();
         let mut out = Vec::new();
-        let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
-            return vec!["fingerprints are not objects".into()];
-        };
-        for (k, av) in a {
-            let bv = b.get(k).unwrap_or(&Json::Null);
-            if av == bv {
-                continue;
-            }
-            match (av, bv) {
-                (Json::Array(x), Json::Array(y)) => {
-                    let gone: Vec<&Json> = x.iter().filter(|v| !y.contains(v)).collect();
-                    let new: Vec<&Json> = y.iter().filter(|v| !x.contains(v)).collect();
-                    if gone.is_empty() && new.is_empty() {
-                        out.push(format!("{k}: same items, different order"));
-                    } else {
-                        out.push(format!("{k}: removed {}, added {}", compact(&gone), compact(&new)));
-                    }
+        diff_json("", &a, &b, &mut out);
+        out
+    }
+
+    /// The part this server implements: the literal values, the methods in `implemented`
+    /// (absent ones stay absent, so a removed method shows), the class body, and their call
+    /// sites. The version and every other method are left out.
+    pub fn surface(&self, implemented: &[&str]) -> Fingerprint {
+        let keep = |m: &str| m == CLASS_BODY || implemented.contains(&m);
+        Fingerprint {
+            version: String::new(),
+            client_methods: self.client_methods.iter().filter(|m| keep(m)).cloned().collect(),
+            methods: self
+                .methods
+                .iter()
+                .filter(|(m, _)| keep(m))
+                .map(|(m, p)| (m.clone(), p.clone()))
+                .collect(),
+            call_sites: self
+                .call_sites
+                .iter()
+                .filter(|(m, _)| keep(m))
+                .map(|(m, s)| (m.clone(), s.clone()))
+                .collect(),
+            ..self.clone()
+        }
+    }
+
+    /// How `live` differs from this pin, sorted by whether it reaches `implemented`.
+    pub fn drift(&self, live: &Fingerprint, implemented: &[&str]) -> Drift {
+        let all = self.diff(live);
+        if all.is_empty() {
+            return Drift::None;
+        }
+        let surface = self.surface(implemented).diff(&live.surface(implemented));
+        if surface.is_empty() {
+            Drift::Outside(all)
+        } else {
+            Drift::Implemented { surface, all }
+        }
+    }
+}
+
+fn diff_json(path: &str, a: &Json, b: &Json, out: &mut Vec<String>) {
+    if a == b {
+        return;
+    }
+    let at = |k: &str| {
+        if path.is_empty() {
+            k.to_string()
+        } else {
+            format!("{path}.{k}")
+        }
+    };
+    match (a, b) {
+        (Json::Object(x), Json::Object(y)) => {
+            let keys: BTreeSet<&String> = x.keys().chain(y.keys()).collect();
+            for k in keys {
+                match (x.get(k), y.get(k)) {
+                    (Some(xv), Some(yv)) => diff_json(&at(k), xv, yv, out),
+                    (Some(xv), None) => out.push(format!("{}: removed (was {})", at(k), clip(xv))),
+                    (None, Some(yv)) => out.push(format!("{}: added {}", at(k), clip(yv))),
+                    (None, None) => {}
                 }
-                (Json::Object(x), Json::Object(y)) => {
-                    let keys: BTreeSet<&String> = x.keys().chain(y.keys()).collect();
-                    for kk in keys {
-                        let (xv, yv) = (x.get(kk), y.get(kk));
-                        if xv != yv {
-                            out.push(format!(
-                                "{k}.{kk}: was {}, now {}",
-                                xv.map_or("absent".into(), Json::to_string),
-                                yv.map_or("absent".into(), Json::to_string)
-                            ));
-                        }
-                    }
-                }
-                _ => out.push(format!("{k}: was {av}, now {bv}")),
             }
         }
-        out
+        (Json::Array(x), Json::Array(y)) => {
+            let gone: Vec<&Json> = x.iter().filter(|v| !y.contains(v)).collect();
+            let new: Vec<&Json> = y.iter().filter(|v| !x.contains(v)).collect();
+            if gone.is_empty() && new.is_empty() {
+                out.push(format!("{path}: same items, different order or count"));
+            } else {
+                out.push(format!("{path}: removed {}, added {}", compact(&gone), compact(&new)));
+            }
+        }
+        _ => out.push(format!("{path}: was {a}, now {b}")),
+    }
+}
+
+/// A value for a diff line, cut short when long.
+fn clip(v: &Json) -> String {
+    let s = v.to_string();
+    if s.chars().count() > 300 {
+        format!("{}…", s.chars().take(300).collect::<String>())
+    } else {
+        s
     }
 }
 
@@ -234,8 +358,7 @@ fn capture(src: &str, pattern: &str, what: &str) -> Result<String, String> {
 
 struct ClassInfo {
     methods: Vec<String>,
-    strings: BTreeSet<String>,
-    keys: BTreeSet<String>,
+    prints: BTreeMap<String, MethodPrint>,
 }
 
 /// The API client: the class whose body holds the `"auth/exchange-auth-code"` literal.
@@ -260,22 +383,40 @@ fn client_class(src: &str) -> Result<ClassInfo, String> {
     }
     let mut info = ClassInfo {
         methods: Vec::new(),
-        strings: BTreeSet::new(),
-        keys: BTreeSet::new(),
+        prints: BTreeMap::new(),
     };
     let (mut depth, mut parens) = (1usize, 0usize);
+    // The method being read: set at its name, back to the class body when its block closes.
+    let mut current = CLASS_BODY.to_string();
+    // Per method, the names it calls bare.
+    let mut called: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     // The last three tokens, newest last.
     let mut window: Vec<Tok> = Vec::new();
     while let Some(t) = lx.next_tok()? {
         match &t {
             Tok::Str(s) | Tok::Tmpl(s) => {
-                info.strings.insert(s.clone());
+                info.prints
+                    .entry(current.clone())
+                    .or_default()
+                    .strings
+                    .insert(s.clone());
             }
             Tok::Punct(p) if p == "(" => {
                 if depth == 1 && parens == 0 {
                     if let Some(Tok::Ident(name)) = window.last() {
                         if !matches!(name.as_str(), "static" | "async" | "get" | "set") {
                             info.methods.push(name.clone());
+                            current = name.clone();
+                            info.prints.entry(current.clone()).or_default();
+                        }
+                    }
+                } else if current != CLASS_BODY {
+                    // A call by bare name (`$t(e)`, not `this.fetch(` or `new URL(`): maybe a helper.
+                    if let [.., before, Tok::Ident(name)] = window.as_slice() {
+                        let bare = !matches!(before, Tok::Punct(b) if b == ".")
+                            && !matches!(before, Tok::Ident(b) if b == "new" || b == "function");
+                        if bare && !is_keyword(name) {
+                            called.entry(current.clone()).or_default().insert(name.clone());
                         }
                     }
                 }
@@ -288,13 +429,16 @@ fn client_class(src: &str) -> Result<ClassInfo, String> {
                 if depth == 0 {
                     break;
                 }
+                if depth == 1 && parens == 0 {
+                    current = CLASS_BODY.to_string();
+                }
             }
             Tok::Punct(p) if p == ":" => {
                 if let [.., before, key] = window.as_slice() {
                     let opens = matches!(before, Tok::Punct(b) if b == "{" || b == ",");
                     if opens {
                         if let Tok::Ident(k) | Tok::Str(k) = key {
-                            info.keys.insert(k.clone());
+                            info.prints.entry(current.clone()).or_default().keys.insert(k.clone());
                         }
                     }
                 }
@@ -312,7 +456,97 @@ fn client_class(src: &str) -> Result<ClassInfo, String> {
     if info.methods.is_empty() {
         return Err("the client class has no methods".into());
     }
+    for (method, names) in called {
+        let print = info.prints.entry(method).or_default();
+        for name in names {
+            if let Some(helper) = function_print(src, &name)? {
+                print.helper_strings.extend(helper.strings);
+                print.helper_keys.extend(helper.keys);
+            }
+        }
+    }
     Ok(info)
+}
+
+fn is_keyword(w: &str) -> bool {
+    matches!(
+        w,
+        "if" | "for"
+            | "while"
+            | "switch"
+            | "catch"
+            | "return"
+            | "typeof"
+            | "await"
+            | "yield"
+            | "void"
+            | "delete"
+            | "in"
+            | "of"
+            | "instanceof"
+            | "do"
+            | "else"
+            | "throw"
+            | "case"
+            | "super"
+            | "import"
+    )
+}
+
+/// The strings and keys of every `function NAME(…){…}` declaration in `src`, merged; `None` when
+/// there is none (a global such as `fetch`, or a local arrow function). Minifiers reuse short
+/// names in nested scopes, so this may take in more than the helper; that errs towards drift.
+fn function_print(src: &str, name: &str) -> Result<Option<MethodPrint>, String> {
+    let re =
+        Regex::new(&format!(r"(?:^|[^\w$.])function\s+{}\s*\(", regex::escape(name))).map_err(|e| e.to_string())?;
+    let mut found: Option<MethodPrint> = None;
+    for m in re.find_iter(src) {
+        let at = m.start() + m.as_str().find("function").unwrap_or(0);
+        let mut lx = Lexer::new(src, at);
+        let print = found.get_or_insert_with(MethodPrint::default);
+        let (mut depth, mut parens, mut started) = (0usize, 0usize, false);
+        let mut window: Vec<Tok> = Vec::new();
+        let mut budget = 200_000usize;
+        while let Some(t) = lx.next_tok()? {
+            budget = budget
+                .checked_sub(1)
+                .ok_or_else(|| format!("function {name} does not end"))?;
+            match &t {
+                Tok::Str(s) | Tok::Tmpl(s) => {
+                    print.strings.insert(s.clone());
+                }
+                Tok::Punct(p) if p == "(" => parens += 1,
+                Tok::Punct(p) if p == ")" => parens = parens.saturating_sub(1),
+                Tok::Punct(p) if p == "{" => {
+                    if !started && parens == 0 {
+                        started = true;
+                    }
+                    depth += 1;
+                }
+                Tok::Punct(p) if p == "}" => {
+                    depth = depth.saturating_sub(1);
+                    if started && depth == 0 {
+                        break;
+                    }
+                }
+                Tok::Punct(p) if p == ":" => {
+                    if let [.., before, key] = window.as_slice() {
+                        if matches!(before, Tok::Punct(b) if b == "{" || b == ",") {
+                            if let Tok::Ident(k) | Tok::Str(k) = key {
+                                print.keys.insert(k.clone());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            window.push(t);
+            if window.len() > 3 {
+                window.remove(0);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The key sets of the object literals passed to `.method(`, one set per object argument
@@ -653,5 +887,30 @@ mod tests {
         v2.extend(&zip);
         assert_eq!(crx_zip(&v2).unwrap(), &zip[..]);
         assert!(crx_zip(b"nope").is_err());
+    }
+
+    #[test]
+    fn unpacks_inside_the_directory_only() {
+        use std::io::Write;
+        let zip_of = |entries: &[(&str, &[u8])]| {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            for (name, data) in entries {
+                w.start_file(*name, opts).unwrap();
+                w.write_all(data).unwrap();
+            }
+            w.finish().unwrap().into_inner()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("ext");
+        let mut crx = b"Cr24".to_vec();
+        crx.extend(3u32.to_le_bytes());
+        crx.extend(0u32.to_le_bytes());
+        crx.extend(zip_of(&[("manifest.json", b"{}"), ("js/a.js", b"x")]));
+        assert_eq!(unpack_crx(&crx, &out).unwrap(), 2);
+        assert_eq!(std::fs::read(out.join("js/a.js")).unwrap(), b"x");
+        let evil = zip_of(&[("../evil.js", b"x")]);
+        assert!(unpack_crx(&evil, &out).unwrap_err().contains("outside"));
+        assert!(!dir.path().join("evil.js").exists());
     }
 }

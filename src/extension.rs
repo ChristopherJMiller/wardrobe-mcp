@@ -2,13 +2,48 @@
 //!
 //! wardrobe-mcp makes only the calls that "Whering: Save to Wardrobe, Wishlist & Moodboard"
 //! (Chrome Web Store id [`EXTENSION_ID`]) makes, with the same bodies. The values here were read
-//! from version [`EXTENSION_VERSION`]; `extension/fingerprint.json` pins the rest of its API
-//! client, and `wardrobe-mcp extension-check` fails when the published extension differs.
+//! from the version in `extension/fingerprint.json`, which pins the rest of its API client;
+//! `wardrobe-mcp extension-check` compares the published extension with it.
+
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
 pub const EXTENSION_ID: &str = "kjdgcemdlnbdohbcmnamlnnfkjoijfol";
-pub const EXTENSION_VERSION: &str = "3.0.5";
+
+/// The pinned fingerprint, built in.
+pub const PIN: &str = include_str!("../extension/fingerprint.json");
+
+/// The extension version the pin was read from.
+pub fn pinned_version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION.get_or_init(|| {
+        serde_json::from_str::<serde_json::Value>(PIN)
+            .ok()
+            .and_then(|v| v["version"].as_str().map(str::to_string))
+            .unwrap_or_else(|| "unknown".into())
+    })
+}
+
+/// The extension's client methods this server mirrors (`src/whering.rs`, `src/firebase.rs`),
+/// and the class helpers they go through. A change in one of these, or in their call sites, is a
+/// change to a call this server makes. The rest of the class (`createPieces`, which the extension
+/// never calls, and anything new) is outside.
+pub const IMPLEMENTED_METHODS: &[&str] = &[
+    "constructor",
+    "url",
+    "fetch",
+    "userByID",
+    "exchangeAuthCodeForFirebaseToken",
+    "getWishlistFolders",
+    "getMoodboards",
+    "createMoodboard",
+    "updateMoodboard",
+    "createWishlistFolder",
+    "createWishlistItem",
+    "createPiece",
+    "uploadSingleImage",
+];
 
 /// The API client's base (`Dt.apiUrl`).
 pub const API_BASE: &str = "https://api.whering.co.uk/app/v1/";

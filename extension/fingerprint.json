@@ -24,40 +24,194 @@
     "createPieces",
     "uploadSingleImage"
   ],
-  "client_strings": [
-    "Bearer ${}",
-    "PATCH",
-    "POST",
-    "Unexpected response from auth code exchange endpoint",
-    "auth/exchange-auth-code",
-    "base64",
-    "bucket/image",
-    "file",
-    "headers",
-    "images",
-    "moodboards",
-    "moodboards/${}",
-    "object",
-    "piece",
-    "piece/bulk",
-    "resource_type",
-    "shop_link",
-    "string",
-    "url",
-    "users/${}",
-    "wishlists/folders",
-    "wishlists/items"
-  ],
-  "client_keys": [
-    "Authorization",
-    "auth_code",
-    "body",
-    "headers",
-    "limit",
-    "method",
-    "page",
-    "userId"
-  ],
+  "methods": {
+    "constructor": {
+      "strings": [
+        "Bearer ${}",
+        "headers"
+      ],
+      "keys": [
+        "Authorization"
+      ]
+    },
+    "createMoodboard": {
+      "strings": [
+        "POST",
+        "moodboards"
+      ],
+      "keys": [
+        "method"
+      ],
+      "helper_strings": [
+        "Content-Type",
+        "application/json"
+      ],
+      "helper_keys": [
+        "Content-Type",
+        "body",
+        "headers"
+      ]
+    },
+    "createPiece": {
+      "strings": [
+        "POST",
+        "piece"
+      ],
+      "keys": [
+        "method"
+      ],
+      "helper_strings": [
+        "Content-Type",
+        "application/json"
+      ],
+      "helper_keys": [
+        "Content-Type",
+        "body",
+        "headers"
+      ]
+    },
+    "createPieces": {
+      "strings": [
+        "POST",
+        "images",
+        "piece/bulk",
+        "shop_link"
+      ],
+      "keys": [
+        "body",
+        "method"
+      ]
+    },
+    "createWishlistFolder": {
+      "strings": [
+        "POST",
+        "wishlists/folders"
+      ],
+      "keys": [
+        "method"
+      ],
+      "helper_strings": [
+        "Content-Type",
+        "application/json"
+      ],
+      "helper_keys": [
+        "Content-Type",
+        "body",
+        "headers"
+      ]
+    },
+    "createWishlistItem": {
+      "strings": [
+        "POST",
+        "wishlists/items"
+      ],
+      "keys": [
+        "method"
+      ],
+      "helper_strings": [
+        "Content-Type",
+        "application/json"
+      ],
+      "helper_keys": [
+        "Content-Type",
+        "body",
+        "headers"
+      ]
+    },
+    "exchangeAuthCodeForFirebaseToken": {
+      "strings": [
+        "POST",
+        "Unexpected response from auth code exchange endpoint",
+        "auth/exchange-auth-code",
+        "object",
+        "string"
+      ],
+      "keys": [
+        "auth_code",
+        "method"
+      ],
+      "helper_strings": [
+        "Content-Type",
+        "application/json"
+      ],
+      "helper_keys": [
+        "Content-Type",
+        "body",
+        "headers"
+      ]
+    },
+    "fetch": {
+      "strings": [
+        "object",
+        "string"
+      ],
+      "keys": [
+        "headers"
+      ]
+    },
+    "getMoodboards": {
+      "strings": [
+        "moodboards"
+      ],
+      "keys": [
+        "limit",
+        "page",
+        "userId"
+      ]
+    },
+    "getWishlistFolders": {
+      "strings": [
+        "wishlists/folders"
+      ],
+      "keys": [
+        "limit",
+        "page",
+        "userId"
+      ]
+    },
+    "updateMoodboard": {
+      "strings": [
+        "PATCH",
+        "moodboards/${}"
+      ],
+      "keys": [
+        "method"
+      ],
+      "helper_strings": [
+        "Content-Type",
+        "application/json"
+      ],
+      "helper_keys": [
+        "Content-Type",
+        "body",
+        "headers"
+      ]
+    },
+    "uploadSingleImage": {
+      "strings": [
+        "POST",
+        "base64",
+        "bucket/image",
+        "file",
+        "resource_type",
+        "url"
+      ],
+      "keys": [
+        "body",
+        "method"
+      ]
+    },
+    "url": {
+      "strings": [],
+      "keys": []
+    },
+    "userByID": {
+      "strings": [
+        "users/${}"
+      ],
+      "keys": []
+    }
+  },
   "call_sites": {
     "createMoodboard": [
       [
