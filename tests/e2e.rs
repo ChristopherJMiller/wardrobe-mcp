@@ -216,12 +216,30 @@ async fn tools_and_their_annotations() {
         // Each item takes one of three sources.
         let item_ref = schema["properties"]["items"]["items"]["$ref"].as_str().unwrap();
         let item_schema = &schema["$defs"][item_ref.trim_start_matches("#/$defs/")];
-        for k in ["image_url", "image_base64", "image_file", "external_id"] {
+        for k in ["image_url", "image_base64", "image_file", "external_id", "sha256"] {
             assert!(
                 item_schema["properties"].get(k).is_some(),
                 "{name}: {k} in {item_schema}"
             );
         }
+        // image_file is an index or a name, as one plain type list, and says it is not a path.
+        let file_ref = &item_schema["properties"]["image_file"];
+        assert_eq!(file_ref["type"], json!(["integer", "string", "null"]), "{file_ref}");
+        assert_eq!(file_ref["minimum"], json!(0), "{file_ref}");
+        assert!(
+            file_ref.get("anyOf").is_none() && file_ref.get("$ref").is_none(),
+            "{file_ref}"
+        );
+        let says = |v: &Value| v.as_str().unwrap().to_string();
+        assert!(says(&file_ref["description"]).contains("Not a path"), "{file_ref}");
+        assert!(says(&tool["description"]).contains("never a path"), "{tool}");
+        assert!(says(&tool["description"]).contains("sha256"), "{tool}");
+        assert!(
+            says(&item_schema["properties"]["image_base64"]["description"]).contains("sha256"),
+            "{item_schema}"
+        );
+        let sha = &item_schema["properties"]["sha256"];
+        assert_eq!(sha["type"], json!(["string", "null"]), "{sha}");
         // The wardrobe needs no shop link; a wishlist does.
         let required = item_schema["required"].as_array().cloned().unwrap_or_default();
         assert_eq!(
@@ -425,6 +443,125 @@ async fn base64_and_attached_files_are_never_said_back() {
     assert!(!ledger_text(&r).contains(FILE_SIG));
 }
 
+fn statuses_of(out: &Value) -> Vec<&str> {
+    out["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["status"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn image_file_by_name_and_its_mistakes_item_by_item() {
+    let r = start().await;
+    let t = r.iss.token(OWNER, CLIENT);
+    initialize(&r, &t).await;
+    let file = r
+        .shop
+        .file("IMG_2041.jpg", "image/jpeg", noisy(jpeg(1600, 1200, "f"), 2000));
+    let args = json!({
+        "items": [
+            {"image_file": "IMG_2041.jpg"},
+            {"image_file": "file_IMG_2041.jpg"},
+            {"image_file": 0},
+            {"image_file": -1},
+            {"image_file": 1.5},
+            {"image_file": {"path": "/mnt/data/IMG_2041.jpg"}},
+            {"image_file": "/mnt/data/IMG_2041.jpg"},
+            {"image_file": null, "image_url": r.shop.img(400, 400, "n")},
+        ],
+        "image_files": [file],
+        "dry_run": true,
+    });
+    // One call, not a failed one: each mistake is its item's.
+    let (status, resp) = rpc(&r, Some(&t), call("save_to_wardrobe", args)).await;
+    assert_eq!(status, 200);
+    let out = structured(&resp);
+    assert_eq!(
+        statuses_of(out),
+        [
+            "would_save",
+            "would_save",
+            "would_save",
+            "skipped",
+            "skipped",
+            "skipped",
+            "skipped",
+            "would_save"
+        ],
+        "{out}"
+    );
+    for i in 0..3 {
+        assert_eq!(
+            out["results"][i]["file"],
+            json!({"index": 0, "file_id": "file_IMG_2041.jpg", "file_name": "IMG_2041.jpg"})
+        );
+    }
+    let why = |i: usize| out["results"][i]["reason"].as_str().unwrap().to_string();
+    assert!(why(3).starts_with("image_file is -1, a negative number."), "{}", why(3));
+    assert!(why(4).starts_with("image_file is 1.5, a decimal number."), "{}", why(4));
+    assert!(why(5).starts_with("image_file is an object."), "{}", why(5));
+    assert!(why(6).contains("is a path or a local file"), "{}", why(6));
+    for i in 3..7 {
+        assert!(
+            why(i).contains("the server cannot read files on the assistant's side")
+                && why(i).contains(r#"image_files has 1 file: 0 "IMG_2041.jpg"."#),
+            "{}",
+            why(i)
+        );
+        assert_eq!(out["results"][i]["source"], json!("file"));
+    }
+    // null is no image_file at all.
+    assert_eq!(out["results"][7]["source"], json!("url"));
+    assert!(r.w.api_log().is_empty());
+}
+
+#[tokio::test]
+async fn a_sha256_mismatch_saves_nothing_and_says_back_no_data() {
+    use sha2::{Digest, Sha256};
+    let r = start().await;
+    let t = r.iss.token(OWNER, CLIENT);
+    initialize(&r, &t).await;
+    let img = noisy(png(400, 533, "e2e"), 4000);
+    let sha = hex::encode(Sha256::digest(&img));
+    let data = b64(&img);
+    let mut chars = data.clone().into_bytes();
+    chars[3000] = if chars[3000] == b'z' { b'y' } else { b'z' };
+    let altered = String::from_utf8(chars).unwrap();
+    for dry_run in [true, false] {
+        let args = json!({
+            "items": [
+                {"image_base64": altered, "sha256": sha},
+                {"image_base64": data, "sha256": sha.to_uppercase()},
+                {"image_base64": data, "sha256": "not a hash"},
+            ],
+            "dry_run": dry_run,
+        });
+        let (_, resp) = rpc(&r, Some(&t), call("save_to_wardrobe", args)).await;
+        let out = structured(&resp);
+        let ok = if dry_run { "would_save" } else { "saved" };
+        assert_eq!(statuses_of(out), ["skipped", ok, "skipped"], "{out}");
+        let why = out["results"][0]["reason"].as_str().unwrap();
+        assert!(
+            why.starts_with(&format!("the bytes received don't match sha256: {sha} given vs ")),
+            "{why}"
+        );
+        assert!(why.contains("a base64 copy was probably altered"), "{why}");
+        assert_eq!(out["results"][1]["image"]["sha256"], json!(sha));
+        assert!(out["results"][2]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256 must be"));
+        let said = resp.to_string();
+        assert!(!shares_40_chars(&said, &data) && !shares_40_chars(&said, &altered));
+    }
+    assert_eq!(r.w.writes().len(), 2);
+    let kept = ledger_text(&r);
+    assert_eq!(kept.lines().count(), 1);
+    assert!(kept.contains(&format!(r#""sha256":"{sha}""#)), "{kept}");
+}
+
 #[tokio::test]
 async fn a_request_well_over_4_mib_is_accepted() {
     let r = start().await;
@@ -469,8 +606,21 @@ async fn mistyped_arguments_do_not_echo_base64() {
     let t = r.iss.token(OWNER, CLIENT);
     initialize(&r, &t).await;
     let data = b64(&noisy(png(400, 400, "x"), 3000));
+    // Base64 put in image_file is that item's error, and not said back either.
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call("save_to_wardrobe", json!({"items": [{"image_file": data}]})),
+    )
+    .await;
+    let item = &structured(&resp)["results"][0];
+    assert_eq!(item["status"], json!("skipped"), "{item}");
+    assert!(
+        item["reason"].as_str().unwrap().contains("matches no file_name"),
+        "{item}"
+    );
+    assert!(!shares_40_chars(&resp.to_string(), &data));
     for args in [
-        json!({"items": [{"image_file": data}]}),
         json!({"items": data}),
         json!({"items": [{"image_base64": data}], "image_files": data}),
     ] {

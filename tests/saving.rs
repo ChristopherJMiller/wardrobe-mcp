@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use wardrobe_mcp::images::{ImageFetcher, MAX_IMAGE_BYTES};
 use wardrobe_mcp::ledger::{Action, Ledger};
 use wardrobe_mcp::metrics::Metrics;
-use wardrobe_mcp::saver::{BatchOut, ChatFile, ItemIn, Limits, Saver, Status, Target};
+use wardrobe_mcp::saver::{BatchOut, ChatFile, FileRef, ItemIn, Limits, Saver, Status, Target};
 
 struct Rig {
     w: FakeWhering,
@@ -627,14 +627,14 @@ async fn each_item_names_one_image() {
             ..r.item(400, 400, "both")
         },
         ItemIn {
-            image_file: Some(0),
+            image_file: Some(FileRef::Index(0)),
             ..r.item(400, 400, "both")
         },
         ItemIn::url(format!("data:image/png;base64,{data}"), None),
         ItemIn {
             image_url: Some("   ".into()),
             image_base64: Some(" ".into()),
-            image_file: Some(0),
+            image_file: Some(FileRef::Index(0)),
             ..ItemIn::default()
         },
         r.item(400, 400, "fine"),
@@ -819,4 +819,276 @@ async fn dry_run_checks_every_source_and_saves_nothing() {
     assert_eq!(s.usage(), (0, 0));
     assert_eq!(r.ledger_text(), "");
     assert!(r.shop.hits.lock().unwrap().iter().any(|h| h.0 == "/files/a.jpg"));
+}
+
+/// The reasons of a batch's results, in order (an empty string for a result without one).
+fn reasons(out: &BatchOut) -> Vec<&str> {
+    out.results.iter().map(|i| i.reason.as_deref().unwrap_or("")).collect()
+}
+
+#[tokio::test]
+async fn attached_files_by_index_name_or_file_id() {
+    let r = Rig::new().await;
+    let s = r.saver(quick());
+    let a = noisy(png(400, 533, "a"), 500);
+    let b = noisy(jpeg(640, 480, "b"), 500);
+    let c = noisy(png(500, 500, "c"), 500);
+    let mut files = r.files(vec![
+        ("look.png", "image/png", a.clone()),
+        ("IMG_0002.jpg", "image/jpeg", b.clone()),
+        ("c1.png", "image/png", c.clone()),
+        ("c2.png", "image/png", c.clone()),
+    ]);
+    // Two attachments with the same name, as when two photos are both called image.png.
+    files[2].file_name = Some("image.png".into());
+    files[3].file_name = Some("image.png".into());
+    let items = vec![
+        ItemIn::file(0, None),
+        ItemIn::file_named("IMG_0002.jpg", None),
+        // By file_id, with stray spaces.
+        ItemIn::file_named(" file_c1.png ", None),
+        ItemIn::file_named("missing.png", None),
+        ItemIn::file_named("image.png", None),
+        ItemIn::file_named("/mnt/data/look.png", None),
+        ItemIn::file_named("sandbox:/mnt/data/look.png", None),
+        ItemIn::file_named("C:\\Users\\me\\look.png", None),
+        ItemIn::file_named("~/look.png", None),
+        ItemIn::file_named("1", None),
+    ];
+    let out = s
+        .save_with_files(Target::Wardrobe, items, &files, true, false)
+        .await
+        .unwrap();
+    let mut want = vec![Status::WouldSave; 3];
+    want.extend([Status::Skipped; 7]);
+    assert_eq!(statuses(&out), want, "{out:?}");
+    for (res, index, id, bytes) in [
+        (&out.results[0], 0, "file_look.png", &a),
+        (&out.results[1], 1, "file_IMG_0002.jpg", &b),
+        (&out.results[2], 2, "file_c1.png", &c),
+    ] {
+        let f = res.file.as_ref().unwrap();
+        assert_eq!((f.index, f.file_id.as_deref()), (index, Some(id)));
+        assert_eq!(res.image.as_ref().unwrap().sha256, sha(bytes));
+    }
+    assert_eq!(
+        out.results[1].file.as_ref().unwrap().file_name.as_deref(),
+        Some("IMG_0002.jpg")
+    );
+    let why = reasons(&out);
+    let listed = r#"image_files has 4 files: 0 "look.png", 1 "IMG_0002.jpg", 2 "image.png", 3 "image.png"."#;
+    assert!(
+        why[3].contains(r#"image_file "missing.png" matches no file_name or file_id"#),
+        "{}",
+        why[3]
+    );
+    assert!(
+        why[4].contains("matches 2 files of image_files (2, 3)") && why[4].contains("index"),
+        "{}",
+        why[4]
+    );
+    for w in &why[3..] {
+        assert!(w.contains(listed), "{w}");
+    }
+    for w in &why[5..9] {
+        assert!(w.contains("is a path or a local file"), "{w}");
+        assert!(
+            w.contains("the server cannot read files on the assistant's side"),
+            "{w}"
+        );
+        assert!(w.contains("Attach the file, or send it as image_base64"), "{w}");
+    }
+    assert!(why[5].contains(r#""/mnt/data/look.png""#), "{}", why[5]);
+    assert!(why[9].contains("an index is given as a number"), "{}", why[9]);
+    // A name that matched nothing has no file to describe; it is still a file item.
+    assert!(out.results[3..]
+        .iter()
+        .all(|i| i.file.is_none() && i.source == Some("file")));
+    assert!(r.w.api_log().is_empty());
+
+    // Saved for real, the name finds the same bytes as the index.
+    let out = s
+        .save_with_files(
+            Target::Wardrobe,
+            vec![ItemIn::file_named("look.png", None)],
+            &files,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(statuses(&out), vec![Status::Saved]);
+    assert_eq!(r.w.writes()[0].parts[1].len, a.len());
+    assert!(r.ledger_text().contains(r#""file_name":"look.png""#));
+}
+
+#[tokio::test]
+async fn a_name_that_matches_no_file_says_which_there_are() {
+    let r = Rig::new().await;
+    let s = r.saver(quick());
+    // No files at all: say so, and what image_file is for.
+    let out = s
+        .save(
+            Target::Wardrobe,
+            vec![ItemIn::file_named("photo.png", None)],
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    let why = reasons(&out)[0];
+    assert!(
+        why.contains("image_files is empty") && why.contains("Attach the file"),
+        "{why}"
+    );
+    let out = s
+        .save(Target::Wardrobe, vec![ItemIn::file(0, None)], true, false)
+        .await
+        .unwrap();
+    let why = reasons(&out)[0];
+    assert!(
+        why.contains("out of range") && why.contains("image_files is empty"),
+        "{why}"
+    );
+
+    // Many files: the first ten, then a count. A long value is not said back.
+    let names: Vec<String> = (0..12).map(|i| format!("f{i}.png")).collect();
+    let files = r.files(
+        names
+            .iter()
+            .map(|n| (n.as_str(), "image/png", png(400, 400, n)))
+            .collect(),
+    );
+    let long = "x".repeat(500);
+    let out = s
+        .save_with_files(
+            Target::Wardrobe,
+            vec![ItemIn::file_named("nope", None), ItemIn::file_named(long.clone(), None)],
+            &files,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    let why = reasons(&out);
+    assert!(why[0].contains("image_files has 12 files: 0 \"f0.png\"") && why[0].contains("9 \"f9.png\", and 2 more."));
+    assert!(!why[0].contains("f10.png"), "{}", why[0]);
+    assert!(
+        why[1].contains("(a value of 500 characters)") && !why[1].contains("xxxxxxxxxx"),
+        "{}",
+        why[1]
+    );
+}
+
+#[tokio::test]
+async fn sha256_is_checked_against_the_bytes_received() {
+    use base64::Engine;
+    let r = Rig::new().await;
+    let s = r.saver(quick());
+    let a = noisy(png(400, 533, "a"), 3000);
+    let b = noisy(jpeg(800, 600, "b"), 3000);
+    let data = b64(&a);
+    // One character changed in the noise: still a PNG of the same size, but other bytes.
+    let mut chars = data.clone().into_bytes();
+    chars[2000] = if chars[2000] == b'A' { b'B' } else { b'A' };
+    let altered = String::from_utf8(chars).unwrap();
+    let altered_sha = sha(&base64::engine::general_purpose::STANDARD.decode(&altered).unwrap());
+    assert_ne!(altered_sha, sha(&a));
+    let files = r.files(vec![("b.jpg", "image/jpeg", b.clone())]);
+    // The fake shop's image is a PNG header tagged with its file name.
+    let url_sha = sha(&png(400, 400, "400x400-u.png"));
+    let zeros = "0".repeat(64);
+    let batch = |r: &Rig| {
+        vec![
+            ItemIn::base64(data.clone(), None).sha256(sha(&a).to_uppercase()),
+            ItemIn::base64(altered.clone(), None).sha256(sha(&a)),
+            ItemIn::file(0, None).sha256(format!(" {} ", sha(&b))),
+            ItemIn::file(0, None).sha256(sha(&a)),
+            r.item(400, 400, "u").sha256(url_sha.clone()),
+            // Another URL: the same one would be a duplicate before anything is fetched.
+            r.item(400, 400, "v").sha256(zeros.clone()),
+        ]
+    };
+    let want = vec![
+        Status::WouldSave,
+        Status::Skipped,
+        Status::WouldSave,
+        Status::Skipped,
+        Status::WouldSave,
+        Status::Skipped,
+    ];
+
+    // A dry run checks it too.
+    let dry = s
+        .save_with_files(Target::Wardrobe, batch(&r), &files, true, false)
+        .await
+        .unwrap();
+    assert_eq!(statuses(&dry), want, "{dry:?}");
+    let why = reasons(&dry);
+    assert_eq!(
+        why[1],
+        format!(
+            "the bytes received don't match sha256: {} given vs {altered_sha} received; a base64 copy was \
+             probably altered; re-encode it or attach the file instead",
+            sha(&a)
+        )
+    );
+    assert!(why[3].contains(&sha(&a)) && why[3].contains(&sha(&b)) && why[3].contains("not the file that was hashed"));
+    let v_sha = sha(&png(400, 400, "400x400-v.png"));
+    assert!(why[5].contains(&zeros) && why[5].contains(&v_sha) && why[5].contains("the URL serves other bytes"));
+    // What was received is described, so a cut-off copy shows in its byte count.
+    assert_eq!(dry.results[1].image.as_ref().unwrap().sha256, altered_sha);
+    assert!(r.w.api_log().is_empty());
+
+    // For real: the matches are saved, the mismatches are not, and nothing is said back of the data.
+    let out = s
+        .save_with_files(Target::Wardrobe, batch(&r), &files, false, false)
+        .await
+        .unwrap();
+    let want: Vec<Status> = want
+        .into_iter()
+        .map(|w| if w == Status::WouldSave { Status::Saved } else { w })
+        .collect();
+    assert_eq!(statuses(&out), want, "{out:?}");
+    assert_eq!(r.w.writes().len(), 6);
+    let said = serde_json::to_string(&out).unwrap() + &serde_json::to_string(&dry).unwrap();
+    assert!(!shares_40_chars(&said, &data) && !shares_40_chars(&said, &altered));
+
+    // The ledger records the computed hash, as before, and only for what was saved.
+    let kept = r.ledger_text();
+    assert_eq!(kept.lines().count(), 3, "{kept}");
+    for h in [sha(&a), sha(&b), url_sha] {
+        assert!(kept.contains(&format!(r#""sha256":"{h}""#)), "{kept}");
+    }
+    assert!(!kept.contains(&zeros) && !kept.contains(&altered_sha));
+}
+
+#[tokio::test]
+async fn a_malformed_sha256_is_refused() {
+    let r = Rig::new().await;
+    let s = r.saver(quick());
+    let data = b64(&noisy(png(400, 400, "m"), 600));
+    let items: Vec<ItemIn> = ["abc".to_string(), "g".repeat(64), "a".repeat(65), data.clone()]
+        .into_iter()
+        .map(|h| ItemIn::base64(data.clone(), None).sha256(h))
+        .collect();
+    let out = s.save(Target::Wardrobe, items, true, false).await.unwrap();
+    assert_eq!(statuses(&out), vec![Status::Skipped; 4]);
+    assert!(reasons(&out)
+        .iter()
+        .all(|w| w.starts_with("sha256 must be the SHA-256")));
+    // Refused before decoding: no image is described, and the value is not said back.
+    assert!(out.results.iter().all(|i| i.image.is_none()));
+    assert!(!shares_40_chars(&serde_json::to_string(&out).unwrap(), &data));
+    // Blank is the same as absent.
+    let out = s
+        .save(
+            Target::Wardrobe,
+            vec![ItemIn::base64(data, None).sha256("  ")],
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(statuses(&out), vec![Status::WouldSave]);
 }

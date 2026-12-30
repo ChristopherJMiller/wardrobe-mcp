@@ -13,6 +13,11 @@
 //!   resending the same batch skips what was saved;
 //! - one result per item; one failure does not stop the rest (a broken link does).
 //!
+//! An item names an attached file by its index or by its `file_name` or `file_id`; a value that is
+//! none of these (a path on the assistant's side, a negative number) is that item's error, with
+//! what `image_file` is for. An item may also give the image's `sha256`: the bytes got are checked
+//! against it before anything else, dry runs included, and a mismatch saves nothing.
+//!
 //! What goes back, into the ledger or into metrics never holds base64 or a file's download URL: a
 //! base64 item is described by `"source": "base64"` and its image's type, size and hash, and a file
 //! by its index, id and name.
@@ -22,7 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value as Json;
 use tokio::sync::Mutex;
 use url::Url;
@@ -103,6 +108,44 @@ impl fmt::Debug for ChatFile {
     }
 }
 
+/// How an item names one of the call's attached files: its index (from 0), or its `file_name` or
+/// `file_id`. Any other JSON value is read too, as what it is, so that a mistyped `image_file` is
+/// that item's error (saying what `image_file` is for) and not the whole call's.
+#[derive(Clone, PartialEq, Eq)]
+pub enum FileRef {
+    Index(u64),
+    Name(String),
+    /// Neither: what it is, as a reason says it ("-1, a negative number", "an object").
+    Other(String),
+}
+
+impl<'de> Deserialize<'de> for FileRef {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(match Json::deserialize(d)? {
+            Json::Number(n) => match (n.as_u64(), n.as_i64()) {
+                (Some(i), _) => FileRef::Index(i),
+                (None, Some(_)) => FileRef::Other(format!("{n}, a negative number")),
+                (None, None) => FileRef::Other(format!("{n}, a decimal number")),
+            },
+            Json::String(s) => FileRef::Name(s),
+            Json::Bool(b) => FileRef::Other(format!("{b}, a boolean")),
+            Json::Null => FileRef::Other("null".into()),
+            Json::Array(_) => FileRef::Other("an array".into()),
+            Json::Object(_) => FileRef::Other("an object".into()),
+        })
+    }
+}
+
+impl fmt::Debug for FileRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FileRef::Index(i) => write!(f, "{i}"),
+            FileRef::Name(s) => f.write_str(&say(s)),
+            FileRef::Other(what) => f.write_str(what),
+        }
+    }
+}
+
 /// One item of a batch, as asked. It should name exactly one image source; one that names none
 /// or several is reported, and the rest of the batch goes on.
 #[derive(Clone, Default)]
@@ -110,11 +153,13 @@ pub struct ItemIn {
     pub image_url: Option<String>,
     /// Plain base64 or a `data:` URI.
     pub image_base64: Option<String>,
-    /// A 0-based index into the batch's files.
-    pub image_file: Option<u32>,
+    /// One of the batch's files, by index or by name.
+    pub image_file: Option<FileRef>,
     pub shop_link: Option<String>,
     /// The caller's own id for the item, such as `WRD-0005`.
     pub external_id: Option<String>,
+    /// The SHA-256 the image's bytes should have, as hex.
+    pub sha256: Option<String>,
 }
 
 impl ItemIn {
@@ -136,7 +181,16 @@ impl ItemIn {
 
     pub fn file(index: u32, shop_link: Option<String>) -> Self {
         ItemIn {
-            image_file: Some(index),
+            image_file: Some(FileRef::Index(index.into())),
+            shop_link,
+            ..ItemIn::default()
+        }
+    }
+
+    /// A file named by its `file_name` or `file_id`.
+    pub fn file_named(name: impl Into<String>, shop_link: Option<String>) -> Self {
+        ItemIn {
+            image_file: Some(FileRef::Name(name.into())),
             shop_link,
             ..ItemIn::default()
         }
@@ -144,6 +198,11 @@ impl ItemIn {
 
     pub fn external_id(mut self, id: impl Into<String>) -> Self {
         self.external_id = Some(id.into());
+        self
+    }
+
+    pub fn sha256(mut self, hex: impl Into<String>) -> Self {
+        self.sha256 = Some(hex.into());
         self
     }
 }
@@ -159,6 +218,7 @@ impl fmt::Debug for ItemIn {
             .field("image_file", &self.image_file)
             .field("shop_link", &self.shop_link)
             .field("external_id", &self.external_id)
+            .field("sha256", &self.sha256.as_deref().map(say))
             .finish()
     }
 }
@@ -174,6 +234,19 @@ pub fn valid_external_id(id: &str) -> bool {
 
 pub const EXTERNAL_ID_RULE: &str =
     "external_id must be 1 to 64 characters from A-Z a-z 0-9 . _ : / -, starting with a letter or digit";
+
+/// A SHA-256 as hex: 64 characters, either case.
+pub fn valid_sha256(hex: &str) -> bool {
+    hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+pub const SHA256_RULE: &str =
+    "sha256 must be the SHA-256 of the image's bytes, as 64 hex characters; leave it out if you do not have it";
+
+/// What `image_file` is, for the reason given when an item names no attached file.
+pub const FILE_GUIDE: &str = "image_file is the index (from 0) or file_name of a file attached in ChatGPT, as \
+listed in image_files; the server cannot read files on the assistant's side. Attach the file, or send it as \
+image_base64.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -211,7 +284,7 @@ pub struct ImageInfo {
 /// Which attached file an item named: never its download URL.
 #[derive(Debug, Clone, Serialize)]
 pub struct FileOut {
-    pub index: u32,
+    pub index: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -311,6 +384,8 @@ struct Prepared {
     source: Source,
     shop_link: Option<String>,
     external_id: Option<String>,
+    /// The hash the image's bytes must have, lowercased.
+    sha256: Option<String>,
     label: ItemOut,
 }
 
@@ -322,13 +397,18 @@ fn prepare(item: ItemIn, files: &[ChatFile], dest: Destination) -> Result<Prepar
         image_file,
         shop_link,
         external_id,
+        sha256,
     } = item;
     let image_url = image_url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
     let image_base64 = image_base64.filter(|b| !b.trim().is_empty());
+    let image_file = image_file.filter(|f| !matches!(f, FileRef::Name(n) if n.trim().is_empty()));
     let external_id = external_id.map(|e| e.trim().to_string()).filter(|e| !e.is_empty());
     let shop_link = shop_link.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let sha256 = sha256.map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty());
     let id_ok = external_id.as_deref().map(valid_external_id);
     let shop_ok = shop_link.as_deref().map(is_http_url);
+    // Which attached file the item names, or why it names none.
+    let named = image_file.as_ref().map(|f| find_file(f, files));
 
     // Say back only what is safe to: a URL that is one, a valid id, never base64.
     let mut label = ItemOut::new(Status::Skipped);
@@ -339,14 +419,23 @@ fn prepare(item: ItemIn, files: &[ChatFile], dest: Destination) -> Result<Prepar
     if dest != Destination::Moodboard && shop_ok == Some(true) {
         label.shop_link = shop_link.clone();
     }
-    if let Some(i) = image_file {
-        let f = files.get(i as usize);
-        label.file = Some(FileOut {
-            index: i,
-            file_id: f.and_then(|f| short(&f.file_id, 128)),
-            file_name: f.and_then(|f| f.file_name.as_deref().and_then(|n| short(n, 255))),
-        });
-    }
+    label.file = match (&image_file, &named) {
+        (_, Some(Ok(i))) => {
+            let f = &files[*i];
+            Some(FileOut {
+                index: *i as u64,
+                file_id: short(&f.file_id, 128),
+                file_name: f.file_name.as_deref().and_then(|n| short(n, 255)),
+            })
+        }
+        // An index out of range is said back; a name that matches nothing is in the reason.
+        (Some(FileRef::Index(i)), _) => Some(FileOut {
+            index: *i,
+            file_id: None,
+            file_name: None,
+        }),
+        _ => None,
+    };
 
     let given: Vec<&str> = [
         ("image_url", image_url.is_some()),
@@ -368,16 +457,13 @@ fn prepare(item: ItemIn, files: &[ChatFile], dest: Destination) -> Result<Prepar
         }
         (Some(u), _, _) => Source::Url(u),
         (_, Some(b), _) => Source::Base64(b),
-        (_, _, Some(i)) => match files.get(i as usize) {
-            Some(f) => Source::File(f.clone()),
-            None => {
+        (_, _, Some(_)) => match named {
+            Some(Ok(i)) => Source::File(files[i].clone()),
+            Some(Err(why)) => {
                 label.source = Some("file");
-                return Err(label.refuse(format!(
-                    "image_file {i} is out of range: image_files has {} file{}",
-                    files.len(),
-                    if files.len() == 1 { "" } else { "s" }
-                )));
+                return Err(label.refuse(why));
             }
+            None => unreachable!("image_file is given"),
         },
         _ => unreachable!("one source is given"),
     };
@@ -389,6 +475,9 @@ fn prepare(item: ItemIn, files: &[ChatFile], dest: Destination) -> Result<Prepar
     }
     if id_ok == Some(false) {
         return Err(label.refuse(EXTERNAL_ID_RULE));
+    }
+    if sha256.as_deref().is_some_and(|h| !valid_sha256(h)) {
+        return Err(label.refuse(SHA256_RULE));
     }
     // The extension always has a shop link for wishlists (the image's link, or the page), and none
     // for moodboards. The wardrobe takes a piece without one.
@@ -405,8 +494,109 @@ fn prepare(item: ItemIn, files: &[ChatFile], dest: Destination) -> Result<Prepar
         source,
         shop_link,
         external_id,
+        sha256,
         label,
     })
+}
+
+/// The index of the one file of `files` that `f` names. `Err` is the reason it names none, with the
+/// files there are.
+fn find_file(f: &FileRef, files: &[ChatFile]) -> Result<usize, String> {
+    let empty_guide = if files.is_empty() {
+        format!(" {FILE_GUIDE}")
+    } else {
+        String::new()
+    };
+    match f {
+        FileRef::Index(i) => usize::try_from(*i)
+            .ok()
+            .filter(|i| *i < files.len())
+            .ok_or_else(|| format!("image_file {i} is out of range: {}{empty_guide}", list_files(files))),
+        FileRef::Name(name) => {
+            let name = name.trim();
+            let hits: Vec<usize> = files
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.file_name.as_deref() == Some(name) || f.file_id == name)
+                .map(|(i, _)| i)
+                .collect();
+            match hits[..] {
+                [i] => Ok(i),
+                [] if looks_local(name) => Err(format!(
+                    "image_file {} is a path or a local file, not a file attached in ChatGPT. {FILE_GUIDE} {}",
+                    say(name),
+                    list_files(files)
+                )),
+                [] => {
+                    let digits = if name.parse::<u64>().is_ok() {
+                        " (an index is given as a number, not as a string)"
+                    } else {
+                        ""
+                    };
+                    Err(format!(
+                        "image_file {} matches no file_name or file_id in image_files{digits}. {}{empty_guide}",
+                        say(name),
+                        list_files(files)
+                    ))
+                }
+                _ => Err(format!(
+                    "image_file {} matches {} files of image_files ({}); give the index of the one meant, or \
+                     its file_id. {}",
+                    say(name),
+                    hits.len(),
+                    hits.iter().map(usize::to_string).collect::<Vec<_>>().join(", "),
+                    list_files(files)
+                )),
+            }
+        }
+        FileRef::Other(what) => Err(format!("image_file is {what}. {FILE_GUIDE} {}", list_files(files))),
+    }
+}
+
+/// The attached files, as a reason lists them: index and file_name (or file_id), the first ten.
+fn list_files(files: &[ChatFile]) -> String {
+    const SHOWN: usize = 10;
+    if files.is_empty() {
+        return "image_files is empty: no file is attached to this call.".into();
+    }
+    let mut each: Vec<String> = files
+        .iter()
+        .take(SHOWN)
+        .enumerate()
+        .map(|(i, f)| match &f.file_name {
+            Some(n) => format!("{i} {}", say(n)),
+            None => format!("{i} (file_id {})", say(&f.file_id)),
+        })
+        .collect();
+    if files.len() > SHOWN {
+        each.push(format!("and {} more", files.len() - SHOWN));
+    }
+    format!(
+        "image_files has {} file{}: {}.",
+        files.len(),
+        if files.len() == 1 { "" } else { "s" },
+        each.join(", ")
+    )
+}
+
+/// A path or a reference to a file on the assistant's side (its sandbox, a local disk), which the
+/// server cannot read.
+fn looks_local(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    s.starts_with(['/', '~']) || s.contains(":\\") || lower.starts_with("sandbox:") || lower.starts_with("file:")
+}
+
+/// A value to quote in a reason: quoted and escaped when it is at most 100 characters, and not an
+/// http(s) URL (which could be a signed one); otherwise only what it is.
+fn say(s: &str) -> String {
+    let n = s.chars().count();
+    if is_http_url(s) {
+        "(a URL)".into()
+    } else if n <= 100 {
+        format!("{s:?}")
+    } else {
+        format!("(a value of {n} characters)")
+    }
 }
 
 fn is_http_url(s: &str) -> bool {
@@ -576,6 +766,7 @@ impl Saver {
             source,
             shop_link,
             external_id,
+            sha256: expected,
             label,
         } = item;
         let repeat = |e: Entry, by: &str| {
@@ -630,6 +821,20 @@ impl Saver {
             bytes: image.bytes.len(),
             sha256: image.sha256.clone(),
         };
+        // Before anything else, dry runs too: these are not the bytes the caller meant.
+        if let Some(want) = expected.filter(|h| *h != image.sha256) {
+            let why = match source_name {
+                "base64" => "a base64 copy was probably altered; re-encode it or attach the file instead",
+                "file" => "this is not the file that was hashed; check which file image_file names",
+                _ => "the URL serves other bytes than the ones hashed",
+            };
+            let mut out = label.with(Status::Skipped).because(format!(
+                "the bytes received don't match sha256: {want} given vs {} received; {why}",
+                image.sha256
+            ));
+            out.image = Some(info);
+            return (out, None);
+        }
         if !force {
             if let Some(e) = self
                 .ledger
@@ -784,9 +989,55 @@ mod tests {
     }
 
     #[test]
+    fn sha256s() {
+        assert!(valid_sha256(&"a".repeat(64)));
+        assert!(valid_sha256(&"0123456789abcdefABCDEF".repeat(3)[..64]));
+        for bad in ["", "abc", &"a".repeat(63), &"a".repeat(65), &"g".repeat(64)] {
+            assert!(!valid_sha256(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn local_references() {
+        for local in [
+            "/mnt/data/x.png",
+            "~/x.png",
+            "C:\\Users\\x.png",
+            "sandbox:/mnt/data/x.png",
+            "FILE:///x.png",
+        ] {
+            assert!(looks_local(local), "{local}");
+        }
+        for name in ["x.png", "IMG 0001.jpg", "file_abc123", "photos/x.png"] {
+            assert!(!looks_local(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn file_refs_from_any_json() {
+        let read = |v: Json| serde_json::from_value::<FileRef>(v).unwrap();
+        assert_eq!(read(serde_json::json!(2)), FileRef::Index(2));
+        assert_eq!(read(serde_json::json!("a.png")), FileRef::Name("a.png".into()));
+        assert_eq!(
+            read(serde_json::json!(-1)),
+            FileRef::Other("-1, a negative number".into())
+        );
+        assert_eq!(
+            read(serde_json::json!(1.5)),
+            FileRef::Other("1.5, a decimal number".into())
+        );
+        assert_eq!(read(serde_json::json!({"a": 1})), FileRef::Other("an object".into()));
+        assert_eq!(read(serde_json::json!([0])), FileRef::Other("an array".into()));
+        assert_eq!(read(serde_json::json!(true)), FileRef::Other("true, a boolean".into()));
+    }
+
+    #[test]
     fn debug_never_prints_base64_or_a_signed_url() {
         let item = ItemIn::base64("iVBORw0KGgoAAAANSUhEUgAAAZAAAAIVCAYAAAA", None);
         assert!(!format!("{item:?}").contains("iVBOR"));
+        let long = "iVBORw0KGgoAAAANSUhEUgAAAZAAAAIVCAYAAAA".repeat(4);
+        let item = ItemIn::file_named(long.clone(), None).sha256(long);
+        assert!(!format!("{item:?}").contains("iVBOR"), "{item:?}");
         let f = ChatFile {
             download_url: "https://files.example/x?sig=secret".into(),
             file_id: "file_1".into(),

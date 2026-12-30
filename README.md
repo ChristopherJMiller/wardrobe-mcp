@@ -30,7 +30,7 @@ the token check off. It serves one Whering account.
 |------|--------------|-------------|
 | `whering_status` | Whether the link works, the account's first name, saves used against the caps | read-only |
 | `find_product_images` | For a product page URL: candidate images (`og:image`, JSON-LD `Product.image`, large `<img>`s) and the shop link. Many retailers refuse server fetches; the result says so (`blocked`), and the assistant can pass image URLs it found itself | read-only |
-| `save_to_wardrobe` | Up to 10 items per call, each one image (`image_url`, `image_file` or `image_base64`) with an optional `shop_link` and `external_id`; `image_files`, `dry_run` and `force` | idempotent |
+| `save_to_wardrobe` | Up to 10 items per call, each one image (`image_url`, `image_file` or `image_base64`) with an optional `shop_link`, `external_id` and `sha256`; `image_files`, `dry_run` and `force` | idempotent |
 | `list_wishlist_folders` | The wishlist folders | read-only |
 | `create_wishlist_folder` | A new folder | |
 | `save_to_wishlist` | Up to 10 items into a folder, the same way; each needs its `shop_link` | idempotent |
@@ -57,14 +57,26 @@ Each item gives its image exactly one way. An item with none, or with more than
 one, is skipped with the reason; the rest of the batch goes on.
 
 - `image_url`: fetched as the extension fetches it (below).
-- `image_file`: an index (from 0) into the call's `image_files`, the files the
-  user attached in ChatGPT. The three save tools declare
-  `_meta["openai/fileParams"]: ["image_files"]`, so ChatGPT passes each
-  attachment there as `{download_url, file_id, mime_type, file_name}`. The
-  server downloads it with the same guards as an image URL: public addresses
-  only, 15 MB, the same timeouts. `download_url` is signed, so it is never
-  returned, recorded or logged; results name the file by its index, `file_id`
-  and `file_name`.
+- `image_file`: one of the call's `image_files`, the files the user attached
+  in ChatGPT, named by its index (from 0) or by its `file_name` or `file_id`
+  (the schema says `"type": ["integer", "string", "null"]`). The three save
+  tools declare `_meta["openai/fileParams"]: ["image_files"]`, so ChatGPT
+  passes each attachment there as `{download_url, file_id, mime_type,
+  file_name}`. The server downloads it with the same guards as an image URL:
+  public addresses only, 15 MB, the same timeouts. `download_url` is signed,
+  so it is never returned, recorded or logged; results name the file by its
+  index, `file_id` and `file_name`.
+
+  A name must match exactly one file. One that matches none, or several, is
+  that item's error, and the reason lists the files there are (the first ten,
+  by index and name). `image_file` is not a path: the server cannot read the
+  assistant's sandbox, and ChatGPT has been seen passing `/mnt/data/x.png`. A
+  value that looks like one (starting with `/`, `~`, `sandbox:` or `file:`,
+  or holding `:\`) gets a reason that says so, and to attach the file or send
+  it as base64. Any other value (a negative or decimal number, an object) is
+  also that item's error with the same advice, not a failed call. Reasons
+  quote a given value only when it is at most 100 characters and not an http
+  URL.
 - `image_base64`: the image itself, as plain base64 or a
   `data:image/<type>;base64,` URI. Whitespace, missing padding and the
   URL-safe alphabet are all fine. It is never returned, recorded or logged:
@@ -79,8 +91,21 @@ most 15 MB, over 200 px on the shorter side. URL images are checked as before.
 Base64 is for small images and for scripts that call the server directly. In
 a chat, an assistant cannot write out a photo of several megabytes as base64:
 it would have to type the whole thing out as text, and a long one gets cut off
-or garbled. Photos the user attaches in ChatGPT go through `image_files`, and
-nothing has to be typed out.
+or garbled. Worse, a dropped or changed character can still decode to a
+different image that looks valid. Photos the user attaches in ChatGPT go
+through `image_files`, and nothing has to be typed out.
+
+Every item also takes an optional `sha256`: the SHA-256 of the image's bytes,
+64 hex characters in either case. The server hashes the bytes it decoded,
+downloaded or fetched and compares. On a mismatch the item is skipped and
+nothing is saved; the reason names both hashes (`the bytes received don't
+match sha256: <given> given vs <received> received; a base64 copy was probably
+altered; re-encode it or attach the file instead`), and the result's `image`
+describes what was received, so a cut-off copy shows in its byte count. A
+malformed value is that item's error too. The tool descriptions ask an
+assistant that sends base64 to hash the file before encoding it and pass the
+hash along. The ledger is unchanged: its `sha256` is the computed hash, as
+before.
 
 Every item also takes an optional `external_id`: your own id for it, 1 to 64
 characters from `A-Z a-z 0-9 . _ : / -`, starting with a letter or digit. It is
@@ -88,7 +113,8 @@ recorded with the save, returned in the item's result, and is a duplicate key
 (below).
 
 `dry_run` works for every source: it fetches, downloads or decodes the image,
-checks it, reports what would happen and saves nothing.
+checks it (and its `sha256`, when given), reports what would happen and saves
+nothing.
 
 ### The calls
 

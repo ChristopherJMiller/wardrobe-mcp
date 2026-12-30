@@ -17,7 +17,7 @@ use serde_json::{json, Value as Json};
 use crate::extension::{self, LIST_PAGE_SIZE};
 use crate::ledger::{Action, Entry};
 use crate::product::PageReader;
-use crate::saver::{valid_external_id, ChatFile, ItemIn, Saver, Target, EXTERNAL_ID_RULE};
+use crate::saver::{valid_external_id, ChatFile, FileRef, ItemIn, Saver, Target, EXTERNAL_ID_RULE};
 use crate::whering::{Page, WheringError, WARDROBE_PAGE_SIZE};
 
 const INSTRUCTIONS: &str = "This server saves clothes to the user's Whering account the way Whering's own \
@@ -25,9 +25,11 @@ browser extension does: an image, and the product page it came from when there i
 wishlist folder or a moodboard. Whering removes the background and classifies each piece itself; there is no \
 brand, price or category to send. Give each item's image as exactly one of: `image_url` (use \
 `find_product_images` to get candidates from a product page; many retailers block it, so pass image URLs you \
-found yourself); `image_file`, the index of a file the user attached, listed in `image_files`; or \
-`image_base64`, for small images only (do not try to write out a photo as base64 in a chat). Up to 10 items \
-per call. Give `external_id` when the user has their own id for a piece (such as WRD-0005): it is recorded and \
+found yourself); `image_file`, a file the user attached in ChatGPT, named by its index in `image_files` (from 0) \
+or its file_name: it is not a path, and the server cannot read files on your side (such as /mnt/data/...); or \
+`image_base64`, for small images only (do not try to write out a photo as base64 in a chat). With image_base64, \
+compute the file's SHA-256 before encoding it and pass it as the item's `sha256`: the server checks the bytes it \
+decodes against it, so a copy altered on the way is refused instead of saved. Up to 10 items per call. Give `external_id` when the user has their own id for a piece (such as WRD-0005): it is recorded and \
 stops a second save of the same id. Saves go at a person's pace, several seconds apart, with hourly and daily \
 caps; when a call runs out of time or hits a cap, unattempted items are reported, and sending the same batch \
 again skips what was saved. Prefer the product's main photo, of the item alone, at the largest size offered. \
@@ -111,6 +113,21 @@ impl JsonSchema for ChatFile {
     }
 }
 
+/// `image_file`: an index or a name, in one plain type list. Inlined, so the field's `Option` adds
+/// `null` to the list and its description sits beside it. Other values are read too, and refused
+/// per item (`FileRef::Other`), but the schema offers only these two.
+impl JsonSchema for FileRef {
+    fn inline_schema() -> bool {
+        true
+    }
+    fn schema_name() -> Cow<'static, str> {
+        "FileRef".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        schemars::json_schema!({"type": ["integer", "string"], "minimum": 0})
+    }
+}
+
 /// `_meta` for a tool whose `image_files` ChatGPT fills with the user's attached files.
 fn file_params() -> MetaObject {
     let mut m = MetaObject::new();
@@ -131,12 +148,20 @@ pub struct WardrobeItem {
     #[serde(default)]
     pub image_url: Option<String>,
     /// The image itself, as base64 or a `data:image/...;base64,` URI: JPEG, PNG or WebP, at most 15 MB.
-    /// For small images and scripts; a photo the user attached goes through image_file.
+    /// For small images and scripts; a photo the user attached goes through image_file. Compute the
+    /// file's sha256 before encoding it and pass it too, so a copy altered on the way is caught.
     #[serde(default)]
     pub image_base64: Option<String>,
-    /// Which of image_files (the files the user attached) holds the image: its index, from 0.
+    /// Which of image_files (the files the user attached in ChatGPT) holds the image: its index, from 0,
+    /// or its file_name or file_id. Not a path: the server cannot read files on the assistant's side
+    /// (such as /mnt/data/...); send such an image as image_base64.
     #[serde(default)]
-    pub image_file: Option<u32>,
+    pub image_file: Option<FileRef>,
+    /// The SHA-256 of the image's bytes, as 64 hex characters, when you have it. The server checks the
+    /// bytes it decodes or downloads against it and saves nothing if they differ. Recommended with
+    /// image_base64: compute it from the file before encoding.
+    #[serde(default)]
+    pub sha256: Option<String>,
     /// The product page the image is from, kept as the piece's shop link. Leave it out when there is none.
     #[serde(default)]
     pub shop_link: Option<String>,
@@ -153,12 +178,20 @@ pub struct WishlistItem {
     #[serde(default)]
     pub image_url: Option<String>,
     /// The image itself, as base64 or a `data:image/...;base64,` URI: JPEG, PNG or WebP, at most 15 MB.
-    /// For small images and scripts; a photo the user attached goes through image_file.
+    /// For small images and scripts; a photo the user attached goes through image_file. Compute the
+    /// file's sha256 before encoding it and pass it too, so a copy altered on the way is caught.
     #[serde(default)]
     pub image_base64: Option<String>,
-    /// Which of image_files (the files the user attached) holds the image: its index, from 0.
+    /// Which of image_files (the files the user attached in ChatGPT) holds the image: its index, from 0,
+    /// or its file_name or file_id. Not a path: the server cannot read files on the assistant's side
+    /// (such as /mnt/data/...); send such an image as image_base64.
     #[serde(default)]
-    pub image_file: Option<u32>,
+    pub image_file: Option<FileRef>,
+    /// The SHA-256 of the image's bytes, as 64 hex characters, when you have it. The server checks the
+    /// bytes it decodes or downloads against it and saves nothing if they differ. Recommended with
+    /// image_base64: compute it from the file before encoding.
+    #[serde(default)]
+    pub sha256: Option<String>,
     /// The product page the image is from. Whering keeps it as the wishlist item's link.
     pub shop_link: String,
     /// The user's own id for this item: 1 to 64 of A-Z a-z 0-9 . _ : / -, starting with a letter or digit.
@@ -173,11 +206,19 @@ pub struct MoodboardItem {
     #[serde(default)]
     pub image_url: Option<String>,
     /// The image itself, as base64 or a `data:image/...;base64,` URI: JPEG, PNG or WebP, at most 15 MB.
+    /// Compute the file's sha256 before encoding it and pass it too, so a copy altered on the way is caught.
     #[serde(default)]
     pub image_base64: Option<String>,
-    /// Which of image_files (the files the user attached) holds the image: its index, from 0.
+    /// Which of image_files (the files the user attached in ChatGPT) holds the image: its index, from 0,
+    /// or its file_name or file_id. Not a path: the server cannot read files on the assistant's side
+    /// (such as /mnt/data/...); send such an image as image_base64.
     #[serde(default)]
-    pub image_file: Option<u32>,
+    pub image_file: Option<FileRef>,
+    /// The SHA-256 of the image's bytes, as 64 hex characters, when you have it. The server checks the
+    /// bytes it decodes or downloads against it and saves nothing if they differ. Recommended with
+    /// image_base64: compute it from the file before encoding.
+    #[serde(default)]
+    pub sha256: Option<String>,
     /// The user's own id for this image. An id already added to this moodboard makes it a duplicate.
     #[serde(default)]
     pub external_id: Option<String>,
@@ -191,6 +232,7 @@ impl From<WardrobeItem> for ItemIn {
             image_file: i.image_file,
             shop_link: i.shop_link,
             external_id: i.external_id,
+            sha256: i.sha256,
         }
     }
 }
@@ -203,6 +245,7 @@ impl From<WishlistItem> for ItemIn {
             image_file: i.image_file,
             shop_link: Some(i.shop_link),
             external_id: i.external_id,
+            sha256: i.sha256,
         }
     }
 }
@@ -215,6 +258,7 @@ impl From<MoodboardItem> for ItemIn {
             image_file: i.image_file,
             shop_link: None,
             external_id: i.external_id,
+            sha256: i.sha256,
         }
     }
 }
@@ -223,7 +267,8 @@ impl From<MoodboardItem> for ItemIn {
 pub struct SaveToWardrobeParams {
     /// Up to 10 items, each one image (by URL, attached file or base64) and its product page when there is one.
     pub items: Vec<WardrobeItem>,
-    /// The files the user attached; items name one by its index (image_file). ChatGPT fills this in.
+    /// The files the user attached in ChatGPT, which ChatGPT fills in; items name one (image_file) by its index
+    /// or file_name.
     #[serde(default)]
     pub image_files: Vec<ChatFile>,
     /// Get and check the images and report what would be saved, without saving anything.
@@ -240,7 +285,8 @@ pub struct SaveToWishlistParams {
     pub folder: String,
     /// Up to 10 items, each one image (by URL, attached file or base64) and its product page.
     pub items: Vec<WishlistItem>,
-    /// The files the user attached; items name one by its index (image_file). ChatGPT fills this in.
+    /// The files the user attached in ChatGPT, which ChatGPT fills in; items name one (image_file) by its index
+    /// or file_name.
     #[serde(default)]
     pub image_files: Vec<ChatFile>,
     #[serde(default)]
@@ -259,7 +305,8 @@ pub struct AddToMoodboardParams {
     /// The older form: image URLs alone. Counted with items.
     #[serde(default)]
     pub image_urls: Vec<String>,
-    /// The files the user attached; items name one by its index (image_file). ChatGPT fills this in.
+    /// The files the user attached in ChatGPT, which ChatGPT fills in; items name one (image_file) by its index
+    /// or file_name.
     #[serde(default)]
     pub image_files: Vec<ChatFile>,
     #[serde(default)]
@@ -552,10 +599,12 @@ impl WardrobeServer {
     }
 
     /// Save clothes to the Whering wardrobe, as the extension's "Add to wardrobe": up to 10 items, each one
-    /// image as image_url, image_file (a file the user attached) or image_base64, with its product page when
-    /// there is one. Each image must be over 200 px on its shorter side; attached and base64 images must be
-    /// JPEG, PNG or WebP. Returns one result per item: saved (with the piece id), duplicate, skipped (with the
-    /// reason), failed, or not_attempted.
+    /// image as image_url, image_file or image_base64, with its product page when there is one. image_file is
+    /// the index or file_name of a file the user attached in ChatGPT (image_files), never a path: the server
+    /// cannot read files on the assistant's side. With image_base64, pass the sha256 of the file computed
+    /// before encoding, so an altered copy is refused. Each image must be over 200 px on its shorter side;
+    /// attached and base64 images must be JPEG, PNG or WebP. Returns one result per item: saved (with the
+    /// piece id), duplicate, skipped (with the reason), failed, or not_attempted.
     #[tool(
         meta = file_params(),
         annotations(
@@ -606,7 +655,9 @@ impl WardrobeServer {
     }
 
     /// Save clothes to a Whering wishlist folder, as the extension's wishlist "Add": up to 10 items, each one
-    /// image (image_url, image_file or image_base64) and its product page.
+    /// image (image_url, image_file or image_base64) and its product page. image_file is the index or
+    /// file_name of a file the user attached in ChatGPT (image_files), never a path. With image_base64, pass
+    /// the sha256 of the file computed before encoding, so an altered copy is refused.
     #[tool(
         meta = file_params(),
         annotations(
@@ -664,7 +715,9 @@ impl WardrobeServer {
     }
 
     /// Add images to a Whering moodboard, as the extension's moodboard "Add": up to 10 items, each one image
-    /// as image_url, image_file or image_base64.
+    /// as image_url, image_file or image_base64. image_file is the index or file_name of a file the user
+    /// attached in ChatGPT (image_files), never a path. With image_base64, pass the sha256 of the file
+    /// computed before encoding, so an altered copy is refused.
     #[tool(
         meta = file_params(),
         annotations(
