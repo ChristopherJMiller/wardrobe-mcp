@@ -14,6 +14,7 @@ use wardrobe_mcp::firebase::{self, Endpoints, Session};
 use wardrobe_mcp::images::ImageFetcher;
 use wardrobe_mcp::ledger::Ledger;
 use wardrobe_mcp::metrics::Metrics;
+use wardrobe_mcp::overlay::Overlay;
 use wardrobe_mcp::product::PageReader;
 use wardrobe_mcp::saver::Saver;
 use wardrobe_mcp::server::App;
@@ -211,6 +212,8 @@ async fn serve() -> anyhow::Result<()> {
     let app = Arc::new(App {
         saver,
         pages: PageReader::new(USER_AGENT),
+        overlay: Overlay::open(&cfg.data_dir)?,
+        wardrobe: Default::default(),
     });
     let cancel = CancellationToken::new();
     let router = wardrobe_mcp::http::router(app, verifier, &cfg.allowed_hosts, cfg.max_request_bytes, cancel.clone());

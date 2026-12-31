@@ -13,6 +13,7 @@ use wardrobe_mcp::config::DEFAULT_MAX_REQUEST_BYTES;
 use wardrobe_mcp::images::ImageFetcher;
 use wardrobe_mcp::ledger::Ledger;
 use wardrobe_mcp::metrics::Metrics;
+use wardrobe_mcp::overlay::Overlay;
 use wardrobe_mcp::product::PageReader;
 use wardrobe_mcp::saver::{Limits, Saver};
 use wardrobe_mcp::server::App;
@@ -57,6 +58,8 @@ async fn start_with(max_request_bytes: usize) -> Running {
     let app = Arc::new(App {
         saver,
         pages: PageReader::for_tests(),
+        overlay: Overlay::open(dir.path()).unwrap(),
+        wardrobe: Default::default(),
     });
     let router = wardrobe_mcp::http::router(app, verifier, &[], max_request_bytes, CancellationToken::new());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -152,18 +155,25 @@ async fn tools_and_their_annotations() {
         vec![
             "add_to_moodboard",
             "create_moodboard",
+            "create_outfit",
             "create_wishlist_folder",
+            "delete_outfit",
             "find_product_images",
             "find_saved",
             "get_wardrobe_piece",
+            "get_wardrobe_taxonomy",
             "list_moodboards",
+            "list_outfits",
             "list_wardrobe",
             "list_wishlist_folders",
             "save_to_wardrobe",
             "save_to_wishlist",
+            "set_piece_metadata",
             "whering_status",
         ]
     );
+    // Outfits are this server's alone: no Whering call, and deleting one is the only destructive tool.
+    let local = ["list_outfits", "delete_outfit"];
     let savers = ["save_to_wardrobe", "save_to_wishlist", "add_to_moodboard"];
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
@@ -175,12 +185,22 @@ async fn tools_and_their_annotations() {
             "list_wardrobe",
             "get_wardrobe_piece",
             "find_saved",
+            "get_wardrobe_taxonomy",
+            "list_outfits",
         ]
         .contains(&name);
         assert_eq!(tool["annotations"]["readOnlyHint"], json!(read_only), "{tool}");
-        assert_eq!(tool["annotations"]["openWorldHint"], json!(true), "{tool}");
+        assert_eq!(
+            tool["annotations"]["openWorldHint"],
+            json!(!local.contains(&name)),
+            "{tool}"
+        );
         if !read_only {
-            assert_eq!(tool["annotations"]["destructiveHint"], json!(false), "{tool}");
+            assert_eq!(
+                tool["annotations"]["destructiveHint"],
+                json!(name == "delete_outfit"),
+                "{tool}"
+            );
         }
         if !savers.contains(&name) {
             assert!(tool.get("_meta").is_none(), "{tool}");
@@ -826,4 +846,246 @@ async fn find_saved_reads_the_ledger_only() {
         let (_, resp) = rpc(&r, Some(&t), call("find_saved", args)).await;
         assert!(tool_error(&resp).contains(says), "{resp}");
     }
+}
+
+#[tokio::test]
+async fn metadata_and_outfits_stay_on_this_server() {
+    let r = start().await;
+    let t = r.iss.token(OWNER, CLIENT);
+    initialize(&r, &t).await;
+    // 14 pieces added by hand, oldest first, then one this server saves: two pages of 12.
+    for n in 0..14 {
+        r.w.add_piece(piece(
+            &format!("hand{n}"),
+            1_767_052_800_000 + n,
+            "https://firebasestorage.example/o/h.png",
+            Value::Null,
+        ));
+    }
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call(
+            "save_to_wardrobe",
+            json!({"items": [{"image_base64": b64(&png(400, 533, "tank")), "external_id": "WRD-0042"}]}),
+        ),
+    )
+    .await;
+    let ours = structured(&resp)["results"][0]["id"].as_str().unwrap().to_string();
+    r.w.clear_log();
+
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call(
+            "set_piece_metadata",
+            json!({"items": [
+                {"external_id": "WRD-0042", "name": "Cactuar tank", "seasons": ["Summer"],
+                 "occasions": ["Gym", "weekend"], "fit": "Relaxed", "notes": "With the black shorts"},
+                {"piece_id": "hand1", "style_tags": ["Classic"], "materials": ["Denim"]},
+                {"piece_id": "gone"},
+                {"external_id": "WRD-9999", "name": "x"},
+                {"piece_id": "hand1", "name": "again"},
+                {"piece_id": "../users/x"},
+                {"piece_id": "hand2", "name": "y".repeat(101)},
+                {"piece_id": "hand3", "external_id": "WRD-0042"},
+            ]}),
+        ),
+    )
+    .await;
+    let results = structured(&resp)["results"].as_array().unwrap().clone();
+    let status: Vec<&str> = results.iter().map(|x| x["status"].as_str().unwrap()).collect();
+    assert_eq!(
+        status,
+        vec!["set", "set", "failed", "failed", "failed", "failed", "failed", "failed"]
+    );
+    assert_eq!(results[0]["piece_id"], json!(ours));
+    assert_eq!(results[0]["external_id"], json!("WRD-0042"));
+    assert_eq!(results[0]["metadata"]["seasons"], json!(["summer"]));
+    assert_eq!(results[0]["metadata"]["occasions"], json!(["gym", "weekend"]));
+    assert!(
+        results[2]["error"].as_str().unwrap().contains("no such piece"),
+        "{}",
+        results[2]
+    );
+    assert!(
+        results[3]["error"].as_str().unwrap().contains("WRD-9999"),
+        "{}",
+        results[3]
+    );
+    assert!(
+        results[4]["error"].as_str().unwrap().contains("twice"),
+        "{}",
+        results[4]
+    );
+    assert!(
+        !results[5]["error"].as_str().unwrap().contains("users"),
+        "{}",
+        results[5]
+    );
+    assert!(
+        results[6]["error"].as_str().unwrap().contains("at most 100"),
+        "{}",
+        results[6]
+    );
+    assert!(
+        results[7]["error"].as_str().unwrap().contains("not hand3"),
+        "{}",
+        results[7]
+    );
+    // Only reads: hand1 and gone were checked; ours is in the ledger. Nothing was sent to Whering.
+    assert!(r.w.writes().is_empty());
+    let checked: Vec<String> = r.w.api_log().into_iter().map(|s| s.path).collect();
+    assert_eq!(checked, vec!["app/v1/piece/hand1", "app/v1/piece/gone"]);
+
+    // Merge keeps what is left out; an empty string clears.
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call("set_piece_metadata", json!({"items": [{"piece_id": ours, "fit": ""}]})),
+    )
+    .await;
+    let m = &structured(&resp)["results"][0];
+    assert_eq!(
+        (m["status"].clone(), m["metadata"]["name"].clone()),
+        (json!("set"), json!("Cactuar tank"))
+    );
+    assert!(m["metadata"].get("fit").is_none());
+    // Replace clears what is left out.
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call(
+            "set_piece_metadata",
+            json!({"replace": true, "items": [{"piece_id": "hand1", "notes": "Dark wash"}]}),
+        ),
+    )
+    .await;
+    let m = &structured(&resp)["results"][0]["metadata"];
+    assert_eq!(m["notes"], json!("Dark wash"));
+    assert!(m.get("style_tags").is_none(), "{m}");
+
+    // The plain list shows metadata; filtered lists read the whole wardrobe once and page it themselves.
+    r.w.clear_log();
+    let (_, resp) = rpc(&r, Some(&t), call("list_wardrobe", json!({}))).await;
+    let page = structured(&resp);
+    assert_eq!(page["pieces"][0]["id"], json!(ours));
+    assert_eq!(page["pieces"][0]["metadata"]["name"], json!("Cactuar tank"));
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call("list_wardrobe", json!({"seasons": ["SUMMER", "winter"]})),
+    )
+    .await;
+    let page = structured(&resp);
+    assert_eq!(
+        (page["matched"].clone(), page["total"].clone(), page["end"].clone()),
+        (json!(1), json!(15), json!(true))
+    );
+    assert_eq!(page["pieces"][0]["id"], json!(ours));
+    let (_, resp) = rpc(&r, Some(&t), call("list_wardrobe", json!({"has_metadata": false}))).await;
+    let page = structured(&resp);
+    assert_eq!(
+        (page["matched"].clone(), page["end"].clone()),
+        (json!(13), json!(false))
+    );
+    assert_eq!(page["pieces"].as_array().unwrap().len(), 12);
+    assert!(page["pieces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|p| p.get("metadata").is_none()));
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call("list_wardrobe", json!({"has_metadata": false, "page": 1})),
+    )
+    .await;
+    let page = structured(&resp);
+    assert_eq!(
+        (page["pieces"].as_array().unwrap().len(), page["end"].clone()),
+        (1, json!(true))
+    );
+    assert_eq!(page["pieces"][0]["id"], json!("hand0"));
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call("list_wardrobe", json!({"metadata_text": "dark WASH"})),
+    )
+    .await;
+    assert_eq!(structured(&resp)["pieces"][0]["id"], json!("hand1"));
+    let (_, resp) = rpc(&r, Some(&t), call("list_wardrobe", json!({"occasions": ["work"]}))).await;
+    assert_eq!(structured(&resp)["matched"], json!(0));
+    // One plain page, then two pages for the first filtered list; the rest came from that read.
+    let lists = r.w.api_log().iter().filter(|s| s.path == "app/v1/piece").count();
+    assert_eq!(lists, 3);
+
+    let (_, resp) = rpc(&r, Some(&t), call("get_wardrobe_taxonomy", json!({}))).await;
+    let tax = structured(&resp);
+    assert_eq!(tax["whering"], json!({"colours": [], "brands": []}));
+    assert_eq!(tax["metadata"]["pieces"], json!(2));
+    assert_eq!(
+        tax["metadata"]["occasions"],
+        json!([{"value": "gym", "pieces": 1}, {"value": "weekend", "pieces": 1}])
+    );
+    assert_eq!(tax["outfits"], json!(0));
+
+    // Outfits: the same pieces make the same outfit.
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call(
+            "create_outfit",
+            json!({"piece_ids": [ours, "hand1"], "name": "Weekend run", "occasions": ["Weekend"]}),
+        ),
+    )
+    .await;
+    let made = structured(&resp).clone();
+    assert_eq!(made["status"], json!("created"));
+    let oid = made["outfit"]["id"].as_str().unwrap().to_string();
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call("create_outfit", json!({"piece_ids": ["hand1", ours]})),
+    )
+    .await;
+    assert_eq!(structured(&resp)["status"], json!("exists"));
+    assert_eq!(structured(&resp)["outfit"]["name"], json!("Weekend run"));
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call("create_outfit", json!({"piece_ids": ["hand1", "gone"]})),
+    )
+    .await;
+    assert!(tool_error(&resp).contains("not in the wardrobe: gone"));
+    let (_, resp) = rpc(&r, Some(&t), call("create_outfit", json!({"piece_ids": []}))).await;
+    assert!(tool_error(&resp).contains("1 to 20"));
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call("list_outfits", json!({"piece_id": "hand1", "occasion": "weekend"})),
+    )
+    .await;
+    assert_eq!(structured(&resp)["total"], json!(1));
+    let (_, resp) = rpc(&r, Some(&t), call("list_outfits", json!({"piece_id": "hand2"}))).await;
+    assert_eq!(structured(&resp)["total"], json!(0));
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call("get_wardrobe_piece", json!({"external_id": "WRD-0042"})),
+    )
+    .await;
+    let one = structured(&resp);
+    assert_eq!(one["metadata"]["name"], json!("Cactuar tank"));
+    assert_eq!(one["outfits"], json!([{"id": oid, "name": "Weekend run"}]));
+    let (_, resp) = rpc(&r, Some(&t), call("delete_outfit", json!({"id": oid}))).await;
+    assert_eq!(structured(&resp)["deleted"], json!(true));
+    let (_, resp) = rpc(&r, Some(&t), call("list_outfits", json!({}))).await;
+    assert_eq!(structured(&resp)["total"], json!(0));
+
+    // Kept in overlay.json beside the ledger; never sent to Whering.
+    assert!(r.w.writes().is_empty());
+    let kept = std::fs::read_to_string(r.dir.path().join("overlay.json")).unwrap();
+    assert!(kept.contains("Cactuar tank") && kept.contains("Dark wash"));
+    assert!(!ledger_text(&r).contains("Cactuar"));
 }

@@ -12,7 +12,10 @@ pace. Whering removes the background and classifies each piece itself. The
 image can be a URL, as with the extension, a file the user attached in
 ChatGPT, or base64; the server uploads the bytes itself either way, so no image
 needs public hosting. Two reads, the wardrobe list and a single piece, are the
-calls Whering's web app makes, since the extension has none.
+calls Whering's web app makes, since the extension has none. Whering's own
+fields cannot be edited from here, so the server keeps its own metadata for
+each piece (a name, seasons, occasions, style tags, materials, fit, styling
+notes) and outfits made of pieces, and never sends them to Whering.
 
 **This is not a public API.** It is the private API the extension uses, read
 from the extension's own code. Whering can change it at any time, and its
@@ -37,13 +40,22 @@ the token check off. It serves one Whering account.
 | `list_moodboards` | The moodboards, with their ids | read-only |
 | `create_moodboard` | A new moodboard | |
 | `add_to_moodboard` | Up to 10 images onto a moodboard, as `items` like the above (no shop link), or `image_urls` as before | idempotent |
-| `list_wardrobe` | One page (12 pieces) of the wardrobe, as Whering's web app lists it: `{page, sort, search}`. Each piece: `id`, `category`, `image`, `created_at`, `archived`, `brand`, `shop_link`, `colours`, `is_favorite`, `privacy`, and `saved_by_us` (`external_id`, `saved_at`, `sha256`) when this server saved it | read-only |
-| `get_wardrobe_piece` | One piece by id: the list's fields, plus `size`, `season`, `worn_count`, `price`, `care_details`, `comments` | read-only |
+| `list_wardrobe` | One page (12 pieces) of the wardrobe, as Whering's web app lists it: `{page, sort, search}`. Each piece: `id`, `category`, `image`, `created_at`, `archived`, `brand`, `shop_link`, `colours`, `is_favorite`, `privacy`, `saved_by_us` (`external_id`, `saved_at`, `sha256`) when this server saved it, and `metadata` when it has some. Filters on that metadata (`seasons`, `occasions`, `style_tags`, `materials`, `fit`, `metadata_text`, `has_metadata`) page through the matching pieces only, with `matched` | read-only |
+| `get_wardrobe_piece` | One piece by `id` or by the `external_id` it was saved with: the list's fields, plus `size`, `season`, `worn_count`, `price`, `care_details`, `comments`, and the `outfits` it is in | read-only |
 | `find_saved` | This server's own record of past saves, looked up by `external_id` or image `sha256` (up to 100 of each): destination, folder or moodboard, piece id, when. No Whering call | read-only |
+| `get_wardrobe_taxonomy` | The values in use: Whering's filter options for the wardrobe (categories, colours, fabrics, tags...) and this server's metadata values, each with how many pieces have it | read-only |
+| `set_piece_metadata` | Up to 50 pieces, by `piece_id` or `external_id`: `name`, `seasons`, `occasions`, `style_tags`, `materials`, `fit`, `notes`. Left-out fields are kept, or cleared with `replace` | idempotent; local |
+| `create_outfit` | An outfit of 1 to 20 pieces, with an optional `name`, `occasions`, `seasons`, `notes`. The same pieces make the same outfit (`replace` updates it) | idempotent; local |
+| `list_outfits` | The outfits, newest first, optionally only those with a `piece_id` or for an `occasion`. No Whering call | read-only; local |
+| `delete_outfit` | Delete an outfit by id; its pieces stay | destructive; local |
 
-None is destructive, and all are open-world. The server cannot edit or delete
-wardrobe pieces; do that in the Whering app. New wardrobe pieces are public by
-default, as they are from the extension.
+Only `delete_outfit` is destructive, and only `list_outfits` and
+`delete_outfit` are closed-world. "Local" means the data is this server's own
+(see [Metadata and outfits](#metadata-and-outfits)): `set_piece_metadata` and
+`create_outfit` only read Whering, to check that the pieces exist. The server
+cannot edit or delete Whering's own fields or pieces; do that in the Whering
+app. New wardrobe pieces are public by default, as they are from the
+extension.
 
 `saved_by_us` is how a collection kept elsewhere (say, a folder of audited
 photos, each with an id like `WRD-0005`) is reconciled with the wardrobe: a
@@ -158,6 +170,31 @@ cover these two calls**: they are not the extension's, so they are not in its
 fingerprint or `IMPLEMENTED_METHODS`. A change on Whering's side shows as failed
 reads in `wardrobe_whering_responses_total{class="client"}`.
 
+### Metadata and outfits
+
+Whering's web app cannot edit a piece, and the Android app's edit calls are
+not known, so what an assistant or an audit knows about a piece is kept here,
+in `DATA_DIR/overlay.json`, beside the ledger. It is never sent to Whering, and
+it stays out of the Whering app.
+
+- **Metadata** is per piece id. List values (seasons, occasions, style tags,
+  materials) are kept trimmed and in lower case, each once, up to 20 per list
+  and 50 characters each; `name` and `fit` up to 100 characters, `notes` up to
+  2000. A piece can be named by the `external_id` it was saved with, so a sync
+  from a sheet of `WRD-` ids needs no piece ids. Each piece must be in the
+  wardrobe: saved by this server, or found by `GET piece/<id>`. Metadata with
+  every field empty is removed.
+- **Filtering** by metadata reads the whole wardrobe from Whering (up to 50
+  pages of 12, in the order asked), keeps it for 30 seconds or until the next
+  wardrobe save, and pages through the matches itself. Within a field any
+  value matches; every field given must match.
+- **Outfits** are named by their pieces: the id is `o-` and 12 hex characters
+  of the SHA-256 of the sorted piece ids, so the same pieces always make the
+  same outfit and a resent call makes no second one.
+- **On disk**, the file is rewritten whole on each change (a temporary file,
+  synced, then renamed over the old one). A damaged file stops startup instead
+  of being replaced. Up to 5000 pieces with metadata and 1000 outfits.
+
 ### Safeguards
 
 - **Pace and caps.** Items go one at a time, at least `SAVE_MIN_GAP_SECS`
@@ -239,7 +276,7 @@ token.
 | `EXPECTED_CLIENT_ID` | yes | | OAuth client the tokens must be for |
 | `ALLOWED_EMAILS_FILE` | yes | | Allowed e-mail addresses (re-read when it changes) |
 | `WHERING_REFRESH_TOKEN_FILE` | yes | | The file `link` wrote |
-| `DATA_DIR` | no | `/data` | Where the ledger lives; keep it on a volume |
+| `DATA_DIR` | no | `/data` | Where the ledger and the metadata and outfits (`overlay.json`) live; keep it on a volume |
 | `SAVE_MIN_GAP_SECS` | no | `5` | Least time between saves (2–600) |
 | `SAVES_PER_HOUR` | no | `60` | Hourly cap (1–1000) |
 | `SAVES_PER_DAY` | no | `150` | Daily cap (1–5000) |

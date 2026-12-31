@@ -1,7 +1,9 @@
 //! The MCP tools.
 
 use std::borrow::Cow;
-use std::sync::{Arc, LazyLock};
+use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use regex::Regex;
@@ -14,8 +16,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value as Json};
 
+use crate::extension::Destination;
 use crate::extension::{self, LIST_PAGE_SIZE};
 use crate::ledger::{Action, Entry};
+use crate::overlay::{self, valid_piece_id, FieldsIn, Filter, Outfit, OutfitIn, Overlay};
 use crate::product::PageReader;
 use crate::saver::{valid_external_id, ChatFile, FileRef, ItemIn, Saver, Target, EXTERNAL_ID_RULE};
 use crate::whering::{Page, WheringError, WARDROBE_PAGE_SIZE};
@@ -36,7 +40,14 @@ again skips what was saved. Prefer the product's main photo, of the item alone, 
 Saves cannot be undone here (the extension cannot either): confirm the list with the user before saving many \
 items, and use `dry_run` to check images first. New wardrobe pieces are public by default. `list_wardrobe` and \
 `get_wardrobe_piece` read the wardrobe, marking the pieces this server saved; `find_saved` looks up past saves \
-by external_id or image hash. This server cannot edit or delete pieces; the user does that in the Whering app.";
+by external_id or image hash. Whering's own fields (category, colours, privacy) cannot be edited or pieces deleted \
+here; the user does that in the Whering app. This server keeps its own metadata for each piece instead, which it \
+never sends to Whering: `set_piece_metadata` stores a name, seasons, occasions, style tags, materials, fit and \
+styling notes (by piece id or by the external_id it was saved with); `get_wardrobe_piece` and `list_wardrobe` \
+show it, `list_wardrobe` filters by it (has_metadata: false finds pieces not yet described), and \
+`get_wardrobe_taxonomy` lists the values in use, Whering's and this server's. `create_outfit` keeps an outfit of \
+pieces, also on this server only (it does not appear in the Whering app); `list_outfits` and `delete_outfit` \
+manage them.";
 
 /// The most list pages read for one list call (10 per page, as the extension asks).
 const MAX_LIST_PAGES: u32 = 20;
@@ -44,9 +55,60 @@ const MAX_LIST_PAGES: u32 = 20;
 /// The most keys one `find_saved` call looks up, of each kind.
 const MAX_LOOKUPS: usize = 100;
 
+/// The most wardrobe pages (12 pieces each) read for a list filtered by metadata.
+const MAX_WARDROBE_PAGES: u32 = 50;
+
+/// How long a whole-wardrobe read serves filtered lists before Whering is asked again.
+const WARDROBE_FRESH: Duration = Duration::from_secs(30);
+
+/// The most pieces one `set_piece_metadata` call changes.
+const MAX_METADATA_ITEMS: usize = 50;
+
 pub struct App {
     pub saver: Saver,
     pub pages: PageReader,
+    pub overlay: Overlay,
+    pub wardrobe: WardrobeCache,
+}
+
+/// The whole wardrobe as Whering last listed it, for lists filtered by metadata: read again after
+/// [`WARDROBE_FRESH`], or after a wardrobe save.
+#[derive(Default)]
+pub struct WardrobeCache(Mutex<Option<Listed>>);
+
+#[derive(Clone)]
+struct Listed {
+    at: Instant,
+    sort: &'static str,
+    search: Option<String>,
+    pieces: Arc<Vec<Json>>,
+    /// The first page's answer without its pieces: the totals.
+    head: Arc<Json>,
+    truncated: bool,
+}
+
+impl WardrobeCache {
+    pub fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    fn fresh(&self, sort: &str, search: Option<&str>) -> Option<Listed> {
+        let g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        g.as_ref()
+            .filter(|l| l.at.elapsed() < WARDROBE_FRESH && l.sort == sort && l.search.as_deref() == search)
+            .cloned()
+    }
+
+    fn put(&self, l: Listed) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(l);
+    }
+
+    /// Whether the last read held this piece, however old it is.
+    fn holds(&self, id: &str) -> bool {
+        let g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        g.as_ref()
+            .is_some_and(|l| l.pieces.iter().any(|p| id_of(&p["id"]).as_deref() == Some(id)))
+    }
 }
 
 #[derive(Clone)]
@@ -360,15 +422,41 @@ pub struct ListWardrobeParams {
     /// The order. Newest first by default.
     #[serde(default)]
     pub sort: WardrobeSort,
-    /// Text to search for, at most 100 characters.
+    /// Text for Whering to search for, at most 100 characters.
     #[serde(default)]
     pub search: Option<String>,
+    /// Only pieces whose metadata (from set_piece_metadata) has any of these seasons. Every metadata filter given
+    /// must match; then pages hold the matching pieces, 12 each.
+    #[serde(default)]
+    pub seasons: Vec<String>,
+    /// Only pieces whose metadata has any of these occasions.
+    #[serde(default)]
+    pub occasions: Vec<String>,
+    /// Only pieces whose metadata has any of these style tags.
+    #[serde(default)]
+    pub style_tags: Vec<String>,
+    /// Only pieces whose metadata has any of these materials.
+    #[serde(default)]
+    pub materials: Vec<String>,
+    /// Only pieces whose metadata's fit contains this text.
+    #[serde(default)]
+    pub fit: Option<String>,
+    /// Only pieces whose metadata's name, fit or notes contain this text.
+    #[serde(default)]
+    pub metadata_text: Option<String>,
+    /// true: only pieces with metadata; false: only pieces with none yet.
+    #[serde(default)]
+    pub has_metadata: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PieceParams {
-    /// The piece's id, from `list_wardrobe` or a save's result.
-    pub id: String,
+    /// The piece's id, from `list_wardrobe` or a save's result. Give id or external_id.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// The external_id the piece was saved with (such as WRD-0005), in place of its id.
+    #[serde(default)]
+    pub external_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -379,6 +467,86 @@ pub struct FindSavedParams {
     /// Up to 100 image hashes (SHA-256, 64 hex characters, as a save's result gives them) to look up.
     #[serde(default)]
     pub sha256s: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MetadataItem {
+    /// The piece's id, from `list_wardrobe`. Give piece_id, external_id or both.
+    #[serde(default)]
+    pub piece_id: Option<String>,
+    /// The external_id the piece was saved with through this server (such as WRD-0005), in place of piece_id.
+    #[serde(default)]
+    pub external_id: Option<String>,
+    /// A short name for the piece, such as "Cactuar tank": at most 100 characters.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Seasons it suits, such as summer or transitional. Lists hold up to 20 values of up to 50 characters, kept
+    /// in lower case.
+    #[serde(default)]
+    pub seasons: Option<Vec<String>>,
+    /// Occasions it suits, such as work, gym or wedding guest.
+    #[serde(default)]
+    pub occasions: Option<Vec<String>>,
+    /// Style tags, such as minimal, streetwear or preppy.
+    #[serde(default)]
+    pub style_tags: Option<Vec<String>>,
+    /// Materials, such as cotton or merino wool.
+    #[serde(default)]
+    pub materials: Option<Vec<String>>,
+    /// The fit, such as relaxed or slim: at most 100 characters.
+    #[serde(default)]
+    pub fit: Option<String>,
+    /// Styling notes: what it goes with, how to wear it, care. At most 2000 characters.
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetMetadataParams {
+    /// Up to 50 pieces, each with the fields to set. An empty list or string clears that field.
+    pub items: Vec<MetadataItem>,
+    /// Replace each piece's metadata with what is given, clearing the fields left out (for a sync from a sheet).
+    /// Without it, fields left out are kept.
+    #[serde(default)]
+    pub replace: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateOutfitParams {
+    /// The outfit's pieces, by id from `list_wardrobe`: 1 to 20.
+    pub piece_ids: Vec<String>,
+    /// A name, such as "Friday office": at most 100 characters.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Occasions it suits.
+    #[serde(default)]
+    pub occasions: Vec<String>,
+    /// Seasons it suits.
+    #[serde(default)]
+    pub seasons: Vec<String>,
+    /// Notes on wearing it: at most 2000 characters.
+    #[serde(default)]
+    pub notes: Option<String>,
+    /// The same pieces always make the same outfit. With replace, an outfit of these pieces that exists takes this
+    /// name, occasions, seasons and notes; without it, it is answered unchanged.
+    #[serde(default)]
+    pub replace: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ListOutfitsParams {
+    /// Only outfits with this piece in them.
+    #[serde(default)]
+    pub piece_id: Option<String>,
+    /// Only outfits for this occasion.
+    #[serde(default)]
+    pub occasion: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct OutfitIdParams {
+    /// The outfit's id, from `create_outfit` or `list_outfits`.
+    pub id: String,
 }
 
 fn ok(v: Json) -> Result<CallToolResult, ErrorData> {
@@ -463,10 +631,6 @@ fn save_record(e: &Entry) -> Json {
     Json::Object(r)
 }
 
-fn valid_piece_id(id: &str) -> bool {
-    (1..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-}
-
 impl WardrobeServer {
     pub fn new(app: Arc<App>) -> Self {
         WardrobeServer {
@@ -539,8 +703,139 @@ impl WardrobeServer {
         if let Some(e) = id.as_deref().and_then(|id| self.app.saver.ledger.find_piece(id)) {
             out.insert("saved_by_us".into(), saved_by_us(&e));
         }
+        if let Some(m) = id.as_deref().and_then(|id| self.app.overlay.get(id)) {
+            out.insert("metadata".into(), json!(m));
+        }
         out
     }
+
+    /// The piece a caller names by id, by the external_id it was saved with, or by both (which must
+    /// agree). Answers the piece id.
+    fn resolve_piece(&self, id: Option<&str>, external_id: Option<&str>) -> Result<String, String> {
+        let id = id.map(str::trim).filter(|s| !s.is_empty());
+        let ext = external_id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(id) = id {
+            if !valid_piece_id(id) {
+                return Err("that is not a piece id: 1 to 64 of A-Z a-z 0-9 _ - (list_wardrobe shows them)".into());
+            }
+        }
+        let by_ext = match ext {
+            None => None,
+            Some(x) => {
+                if !valid_external_id(x) {
+                    return Err(format!("external_id: {EXTERNAL_ID_RULE}"));
+                }
+                let saved = self.app.saver.ledger.find_external(Destination::Wardrobe, None, x);
+                match saved.and_then(|e| e.id) {
+                    Some(piece) => Some(piece),
+                    None if id.is_some() => None,
+                    None => return Err(format!("no wardrobe piece was saved here with external_id {x}")),
+                }
+            }
+        };
+        match (id, by_ext) {
+            (Some(id), Some(p)) if p != id => Err(format!(
+                "external_id {} was saved as piece {p}, not {id}",
+                ext.unwrap_or_default()
+            )),
+            (Some(id), _) => Ok(id.to_string()),
+            (None, Some(p)) => Ok(p),
+            (None, None) => Err("give the piece's id or the external_id it was saved with".into()),
+        }
+    }
+
+    /// Whether Whering has piece `id`: saved by this server, in the last wardrobe read, or found by
+    /// asking.
+    async fn piece_exists(&self, id: &str) -> Result<bool, WheringError> {
+        if self.app.saver.ledger.find_piece(id).is_some() || self.app.wardrobe.holds(id) {
+            return Ok(true);
+        }
+        match self.app.saver.whering.get_piece(id).await {
+            Ok(_) => Ok(true),
+            Err(WheringError::Api { status: 404, .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The whole wardrobe in one order, as Whering lists it, page after page (up to
+    /// [`MAX_WARDROBE_PAGES`]); kept for [`WARDROBE_FRESH`].
+    async fn whole_wardrobe(&self, sort: WardrobeSort, search: Option<&str>) -> Result<Listed, WheringError> {
+        if let Some(l) = self.app.wardrobe.fresh(sort.as_str(), search) {
+            return Ok(l);
+        }
+        let mut pieces: Vec<Json> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut head = Json::Null;
+        let mut truncated = true;
+        for page in 0..MAX_WARDROBE_PAGES {
+            let mut body = self.app.saver.whering.list_pieces(page, sort.as_str(), search).await?;
+            let items = body["pieces"].as_array().cloned().unwrap_or_default();
+            let n = items.len();
+            let end = body["end"].as_bool().unwrap_or(n < WARDROBE_PAGE_SIZE as usize);
+            if page == 0 {
+                if let Some(o) = body.as_object_mut() {
+                    o.remove("pieces");
+                }
+                head = body;
+            }
+            // A piece added while paging moves the others along: keep each once.
+            for p in items {
+                if id_of(&p["id"]).is_some_and(|id| seen.insert(id)) {
+                    pieces.push(p);
+                }
+            }
+            if end || n == 0 {
+                truncated = false;
+                break;
+            }
+        }
+        let l = Listed {
+            at: Instant::now(),
+            sort: sort.as_str(),
+            search: search.map(str::to_string),
+            pieces: Arc::new(pieces),
+            head: Arc::new(head),
+            truncated,
+        };
+        self.app.wardrobe.put(l.clone());
+        Ok(l)
+    }
+}
+
+/// The metadata filter a `list_wardrobe` call gives, checked.
+fn wardrobe_filter(p: &ListWardrobeParams) -> Result<Filter, String> {
+    let short = |v: &Option<String>, field: &str| -> Result<Option<String>, String> {
+        let t = v.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        match t {
+            Some(t) if t.chars().count() > 100 => Err(format!("{field} is at most 100 characters")),
+            _ => Ok(t.map(str::to_lowercase)),
+        }
+    };
+    Ok(Filter {
+        seasons: overlay::values(&p.seasons, "seasons")?,
+        occasions: overlay::values(&p.occasions, "occasions")?,
+        style_tags: overlay::values(&p.style_tags, "style_tags")?,
+        materials: overlay::values(&p.materials, "materials")?,
+        fit: short(&p.fit, "fit")?,
+        text: short(&p.metadata_text, "metadata_text")?,
+        has_metadata: p.has_metadata,
+    })
+}
+
+/// An outfit as the outfit tools show it.
+fn outfit_json(o: &Outfit) -> Json {
+    json!(o)
+}
+
+/// How many pieces have each value, most first.
+fn counts<'a>(values: impl Iterator<Item = &'a String>) -> Json {
+    let mut m: BTreeMap<&str, usize> = BTreeMap::new();
+    for v in values {
+        *m.entry(v.as_str()).or_default() += 1;
+    }
+    let mut v: Vec<(&str, usize)> = m.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    Json::Array(v.into_iter().map(|(k, n)| json!({"value": k, "pieces": n})).collect())
 }
 
 #[tool_router(router = tools, vis = "pub")]
@@ -620,8 +915,13 @@ impl WardrobeServer {
         Parameters(Args(p)): Parameters<Args<SaveToWardrobeParams>>,
     ) -> Result<CallToolResult, ErrorData> {
         let items = p.items.into_iter().map(ItemIn::from).collect();
-        self.run_batch(Target::Wardrobe, items, p.image_files, p.dry_run, p.force)
-            .await
+        let out = self
+            .run_batch(Target::Wardrobe, items, p.image_files, p.dry_run, p.force)
+            .await;
+        if !p.dry_run {
+            self.app.wardrobe.clear();
+        }
+        out
     }
 
     /// The user's Whering wishlist folders.
@@ -745,7 +1045,10 @@ impl WardrobeServer {
 
     /// One page (12 pieces) of the user's Whering wardrobe, as Whering's web app lists it: each piece's id,
     /// category, image, when it was added, brand, shop link, colours and more. A piece this server saved
-    /// carries `saved_by_us` (its external_id, when, and the image's sha256); one added another way has none.
+    /// carries `saved_by_us` (its external_id, when, and the image's sha256); one with metadata from
+    /// set_piece_metadata carries `metadata`. Filter by that metadata (seasons, occasions, style_tags, materials,
+    /// fit, metadata_text, has_metadata) and the pages hold only the matching pieces, with `matched` their count;
+    /// has_metadata: false lists the pieces not yet described.
     #[tool(annotations(title = "List wardrobe", read_only_hint = true, open_world_hint = true))]
     async fn list_wardrobe(
         &self,
@@ -754,6 +1057,47 @@ impl WardrobeServer {
         let search = p.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
         if search.is_some_and(|s| s.chars().count() > 100) {
             return fail("search is at most 100 characters");
+        }
+        let filter = match wardrobe_filter(&p) {
+            Ok(f) => f,
+            Err(e) => return fail(e),
+        };
+        if filter.is_active() {
+            let all = match self.whole_wardrobe(p.sort, search).await {
+                Ok(l) => l,
+                Err(e) => return self.whering_failure(&e),
+            };
+            let meta = self.app.overlay.pieces();
+            let matched: Vec<&Json> = all
+                .pieces
+                .iter()
+                .filter(|x| filter.matches(id_of(&x["id"]).and_then(|id| meta.get(&id)).map(|r| &r.fields)))
+                .collect();
+            let size = WARDROBE_PAGE_SIZE as usize;
+            let start = (p.page as usize).saturating_mul(size);
+            let pieces: Vec<Json> = matched
+                .iter()
+                .skip(start)
+                .take(size)
+                .map(|x| Json::Object(self.piece_summary(x)))
+                .collect();
+            let head = &all.head;
+            let mut out = json!({
+                "page": p.page,
+                "end": start.saturating_add(size) >= matched.len(),
+                "total": head["total"],
+                "matched": matched.len(),
+                "archived_total": head["archived_total"],
+                "unarchived_total": head["unarchived_total"],
+                "pieces": pieces,
+            });
+            if all.truncated {
+                out["truncated"] = json!(format!(
+                    "only the first {} pieces were read and filtered",
+                    all.pieces.len()
+                ));
+            }
+            return ok(out);
         }
         let body = match self
             .app
@@ -782,17 +1126,19 @@ impl WardrobeServer {
         }))
     }
 
-    /// One piece of the user's Whering wardrobe, by id: what `list_wardrobe` shows, with its size, season,
-    /// times worn, price, care details and comments.
+    /// One piece of the user's Whering wardrobe, by id or by the external_id it was saved with: what
+    /// `list_wardrobe` shows, with its size, season, times worn, price, care details and comments, this server's
+    /// metadata for it, and the outfits it is in.
     #[tool(annotations(title = "Get wardrobe piece", read_only_hint = true, open_world_hint = true))]
     async fn get_wardrobe_piece(
         &self,
         Parameters(Args(p)): Parameters<Args<PieceParams>>,
     ) -> Result<CallToolResult, ErrorData> {
-        let id = p.id.trim();
-        if !valid_piece_id(id) {
-            return fail("that is not a piece id: 1 to 64 of A-Z a-z 0-9 _ - (list_wardrobe shows them)");
-        }
+        let id = match self.resolve_piece(p.id.as_deref(), p.external_id.as_deref()) {
+            Ok(id) => id,
+            Err(e) => return fail(e),
+        };
+        let id = id.as_str();
         let body = match self.app.saver.whering.get_piece(id).await {
             Ok(b) => b,
             Err(e) => return self.whering_failure(&e),
@@ -805,11 +1151,26 @@ impl WardrobeServer {
         };
         let mut out = self.piece_summary(piece);
         let saved = out.remove("saved_by_us");
+        let meta = out.remove("metadata");
         for k in ["size", "season", "worn_count", "price", "care_details", "comments"] {
             out.insert(k.into(), piece[k].clone());
         }
         if let Some(s) = saved {
             out.insert("saved_by_us".into(), s);
+        }
+        if let Some(m) = meta {
+            out.insert("metadata".into(), m);
+        }
+        let outfits: Vec<Json> = self
+            .app
+            .overlay
+            .outfits()
+            .iter()
+            .filter(|o| o.piece_ids.iter().any(|x| x == id))
+            .map(|o| json!({"id": o.id, "name": o.name}))
+            .collect();
+        if !outfits.is_empty() {
+            out.insert("outfits".into(), Json::Array(outfits));
         }
         ok(Json::Object(out))
     }
@@ -865,6 +1226,249 @@ impl WardrobeServer {
             })
             .collect();
         ok(json!({"external_ids": by_id, "sha256s": by_sha}))
+    }
+
+    /// The vocabulary in use, to describe and filter pieces with: Whering's own filter options for the wardrobe
+    /// (its categories, colours, fabrics, tags and the rest), and the values this server's metadata uses (seasons,
+    /// occasions, style tags, materials, fits) with how many pieces have each.
+    #[tool(annotations(title = "Get wardrobe taxonomy", read_only_hint = true, open_world_hint = true))]
+    async fn get_wardrobe_taxonomy(&self) -> Result<CallToolResult, ErrorData> {
+        let mut out = serde_json::Map::new();
+        match self
+            .app
+            .saver
+            .whering
+            .list_pieces(0, WardrobeSort::default().as_str(), None)
+            .await
+        {
+            Ok(b) => {
+                out.insert("whering".into(), b["filtering_options"].clone());
+                out.insert("whering_total".into(), b["total"].clone());
+            }
+            Err(e) => {
+                if e.is_link_failure() {
+                    self.app.saver.metrics.link(false);
+                }
+                out.insert("whering".into(), Json::Null);
+                out.insert("whering_problem".into(), json!(e.to_string()));
+            }
+        }
+        let meta = self.app.overlay.pieces();
+        let fields: Vec<&overlay::Fields> = meta.values().map(|r| &r.fields).collect();
+        out.insert(
+            "metadata".into(),
+            json!({
+                "pieces": fields.len(),
+                "seasons": counts(fields.iter().flat_map(|f| f.seasons.iter())),
+                "occasions": counts(fields.iter().flat_map(|f| f.occasions.iter())),
+                "style_tags": counts(fields.iter().flat_map(|f| f.style_tags.iter())),
+                "materials": counts(fields.iter().flat_map(|f| f.materials.iter())),
+                "fits": counts(fields.iter().filter_map(|f| f.fit.as_ref())),
+            }),
+        );
+        out.insert("outfits".into(), json!(self.app.overlay.outfits().len()));
+        ok(Json::Object(out))
+    }
+
+    /// Describe wardrobe pieces in this server's own metadata, which is never sent to Whering: a name, seasons,
+    /// occasions, style tags, materials, fit and styling notes. Up to 50 pieces per call, each by piece_id or by
+    /// the external_id it was saved with. Fields left out are kept (or, with replace, cleared); an empty list or
+    /// string clears a field. Each piece must be in the wardrobe. Returns one result per item: set, unchanged,
+    /// cleared (no metadata left) or failed, with the metadata now.
+    #[tool(annotations(
+        title = "Set piece metadata",
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
+    async fn set_piece_metadata(
+        &self,
+        Parameters(Args(p)): Parameters<Args<SetMetadataParams>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if p.items.is_empty() || p.items.len() > MAX_METADATA_ITEMS {
+            return fail(format!("give 1 to {MAX_METADATA_ITEMS} items"));
+        }
+        let mut results: Vec<serde_json::Map<String, Json>> = Vec::new();
+        let mut changes: Vec<(usize, String, FieldsIn)> = Vec::new();
+        for (i, item) in p.items.into_iter().enumerate() {
+            let mut r = serde_json::Map::new();
+            if let Some(x) = item.external_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                r.insert("external_id".into(), json!(x));
+            }
+            let change = FieldsIn {
+                name: item.name,
+                seasons: item.seasons,
+                occasions: item.occasions,
+                style_tags: item.style_tags,
+                materials: item.materials,
+                fit: item.fit,
+                notes: item.notes,
+            };
+            let checked = self
+                .resolve_piece(item.piece_id.as_deref(), item.external_id.as_deref())
+                .and_then(|id| overlay::apply(None, &change, true).map(|_| id))
+                .and_then(|id| {
+                    if changes.iter().any(|(_, x, _)| *x == id) {
+                        Err(format!("piece {id} is in this call twice"))
+                    } else {
+                        Ok(id)
+                    }
+                });
+            let id = match checked {
+                Ok(id) => id,
+                Err(e) => {
+                    r.insert("status".into(), json!("failed"));
+                    r.insert("error".into(), json!(e));
+                    results.push(r);
+                    continue;
+                }
+            };
+            r.insert("piece_id".into(), json!(id));
+            match self.piece_exists(&id).await {
+                Ok(true) => {
+                    changes.push((i, id, change));
+                }
+                Ok(false) => {
+                    r.insert("status".into(), json!("failed"));
+                    r.insert("error".into(), json!("there is no such piece in the wardrobe"));
+                }
+                Err(e) => {
+                    if e.is_link_failure() {
+                        self.app.saver.metrics.link(false);
+                    }
+                    r.insert("status".into(), json!("failed"));
+                    r.insert("error".into(), json!(format!("could not check the piece: {e}")));
+                }
+            }
+            results.push(r);
+        }
+        if !changes.is_empty() {
+            let slots: Vec<usize> = changes.iter().map(|(i, _, _)| *i).collect();
+            let batch = changes.into_iter().map(|(_, id, c)| (id, c)).collect();
+            let done = match self.app.overlay.set(batch, p.replace, Utc::now()) {
+                Ok(Ok(d)) => d,
+                Ok(Err(e)) => return fail(e),
+                Err(e) => {
+                    tracing::error!(error = %e, "the overlay cannot be written");
+                    return fail("this server could not store the metadata; nothing was changed");
+                }
+            };
+            for (slot, d) in slots.into_iter().zip(done) {
+                let r = &mut results[slot];
+                match d {
+                    Ok((outcome, rec)) => {
+                        r.insert("status".into(), json!(outcome));
+                        r.insert("metadata".into(), json!(rec));
+                    }
+                    Err(e) => {
+                        r.insert("status".into(), json!("failed"));
+                        r.insert("error".into(), json!(e));
+                    }
+                }
+            }
+        }
+        let results: Vec<Json> = results.into_iter().map(Json::Object).collect();
+        ok(json!({ "results": results }))
+    }
+
+    /// Keep an outfit: 1 to 20 wardrobe pieces by id, with an optional name, occasions, seasons and notes. It is
+    /// kept on this server only and does not appear in the Whering app. The same pieces always make the same
+    /// outfit: created, or exists (answered unchanged), or with replace, updated. Each piece must be in the
+    /// wardrobe.
+    #[tool(annotations(
+        title = "Create outfit",
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
+    async fn create_outfit(
+        &self,
+        Parameters(Args(p)): Parameters<Args<CreateOutfitParams>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let o = match overlay::outfit_fields(&OutfitIn {
+            piece_ids: p.piece_ids,
+            name: p.name,
+            occasions: p.occasions,
+            seasons: p.seasons,
+            notes: p.notes,
+        }) {
+            Ok(o) => o,
+            Err(e) => return fail(e),
+        };
+        let mut missing = Vec::new();
+        for id in &o.piece_ids {
+            match self.piece_exists(id).await {
+                Ok(true) => {}
+                Ok(false) => missing.push(id.clone()),
+                Err(e) => {
+                    if e.is_link_failure() {
+                        self.app.saver.metrics.link(false);
+                    }
+                    return fail(format!("could not check piece {id}: {e}"));
+                }
+            }
+        }
+        if !missing.is_empty() {
+            return fail(format!("not in the wardrobe: {}", missing.join(", ")));
+        }
+        match self.app.overlay.add_outfit(o, p.replace, Utc::now()) {
+            Ok(Ok((status, outfit))) => ok(json!({"status": status, "outfit": outfit_json(&outfit)})),
+            Ok(Err(e)) => fail(e),
+            Err(e) => {
+                tracing::error!(error = %e, "the overlay cannot be written");
+                fail("this server could not store the outfit")
+            }
+        }
+    }
+
+    /// The outfits kept with create_outfit, newest first: each one's id, name, piece ids, occasions, seasons and
+    /// notes. Optionally only those with a given piece, or for a given occasion. Makes no Whering call;
+    /// get_wardrobe_piece shows a piece.
+    #[tool(annotations(title = "List outfits", read_only_hint = true, open_world_hint = false))]
+    async fn list_outfits(
+        &self,
+        Parameters(Args(p)): Parameters<Args<ListOutfitsParams>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let piece = p.piece_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let occasion = p
+            .occasion
+            .as_deref()
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase())
+            .filter(|s| !s.is_empty());
+        let outfits: Vec<Json> = self
+            .app
+            .overlay
+            .outfits()
+            .iter()
+            .filter(|o| piece.is_none_or(|id| o.piece_ids.iter().any(|x| x == id)))
+            .filter(|o| occasion.as_deref().is_none_or(|w| o.occasions.iter().any(|x| x == w)))
+            .map(outfit_json)
+            .collect();
+        ok(json!({"total": outfits.len(), "outfits": outfits}))
+    }
+
+    /// Delete an outfit kept with create_outfit, by id. Its pieces stay in the wardrobe.
+    #[tool(annotations(
+        title = "Delete outfit",
+        read_only_hint = false,
+        destructive_hint = true,
+        idempotent_hint = true,
+        open_world_hint = false
+    ))]
+    async fn delete_outfit(
+        &self,
+        Parameters(Args(p)): Parameters<Args<OutfitIdParams>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let id = p.id.trim();
+        match self.app.overlay.delete_outfit(id) {
+            Ok(deleted) => ok(json!({"id": id, "deleted": deleted})),
+            Err(e) => {
+                tracing::error!(error = %e, "the overlay cannot be written");
+                fail("this server could not delete the outfit")
+            }
+        }
     }
 }
 

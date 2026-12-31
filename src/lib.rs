@@ -10,6 +10,7 @@ pub mod images;
 pub mod ledger;
 pub mod metrics;
 pub mod netguard;
+pub mod overlay;
 pub mod product;
 pub mod saver;
 pub mod server;
