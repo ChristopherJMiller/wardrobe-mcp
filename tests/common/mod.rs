@@ -263,11 +263,18 @@ fn list_pieces(st: &WState, query: &Option<String>) -> Response {
     }
     let items: Vec<Json> = all.iter().skip(p * l).take(l).cloned().collect();
     let archived = st.pieces.iter().filter(|x| x["archived"] == json!(true)).count();
+    // As the real one: the tags across the whole wardrobe, sorted.
+    let tags: std::collections::BTreeSet<&str> = st
+        .pieces
+        .iter()
+        .flat_map(|x| x["attributes"].as_array().into_iter().flatten())
+        .filter_map(Json::as_str)
+        .collect();
     reply(
         200,
         json!({
             "archived_total": archived, "count": items.len(), "end": (p + 1) * l >= all.len(),
-            "filtered_total": all.len(), "filtering_options": {"colours": [], "brands": []}, "page": p,
+            "filtered_total": all.len(), "filtering_options": {"colours": [], "brands": [], "tags": tags}, "page": p,
             "pieces": items, "slots": [], "total": st.pieces.len(),
             "unarchived_total": st.pieces.len() - archived,
         }),
@@ -473,6 +480,39 @@ async fn handle(State(state): State<Arc<Mutex<WState>>>, req: Request) -> Respon
             )
         }
         ("GET", "piece") => list_pieces(&st, &query),
+        // As the real one (tried 2026-12-30): `attributes` replaces the piece's tags, fields it does not take
+        // (styles among them) are dropped, and the piece comes back.
+        ("PATCH", p) if p.starts_with("piece/") => {
+            if query_param(&query, "userId").as_deref() != Some(UID) {
+                return reply(
+                    403,
+                    json!({"message": "Forbidden", "error": "Forbidden", "statusCode": 403}),
+                );
+            }
+            let id = &p["piece/".len()..];
+            if let Some(a) = json.get("attributes") {
+                if !a.as_array().is_some_and(|a| a.iter().all(Json::is_string)) {
+                    return reply(
+                        400,
+                        json!({"message": ["each value in attributes must be a string"], "error": "Bad Request", "statusCode": 400}),
+                    );
+                }
+            }
+            let now = Utc::now().timestamp_millis();
+            match st.pieces.iter_mut().find(|x| x["id"] == json!(id)) {
+                Some(x) => {
+                    if let Some(a) = json.get("attributes") {
+                        x["attributes"] = a.clone();
+                    }
+                    x["updated_at"] = json!(now);
+                    reply(200, x.clone())
+                }
+                None => reply(
+                    404,
+                    json!({"message": format!("Piece with id {id} not found"), "error": "Not Found", "statusCode": 404}),
+                ),
+            }
+        }
         ("GET", p) if p.starts_with("piece/") => {
             if query_param(&query, "userId").as_deref() != Some(UID) || query.as_deref().unwrap_or("").contains('&') {
                 return reply(

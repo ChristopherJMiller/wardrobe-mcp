@@ -214,6 +214,7 @@ async fn serve() -> anyhow::Result<()> {
         pages: PageReader::new(USER_AGENT),
         overlay: Overlay::open(&cfg.data_dir)?,
         wardrobe: Default::default(),
+        edits: Default::default(),
     });
     let cancel = CancellationToken::new();
     let router = wardrobe_mcp::http::router(app, verifier, &cfg.allowed_hosts, cfg.max_request_bytes, cancel.clone());

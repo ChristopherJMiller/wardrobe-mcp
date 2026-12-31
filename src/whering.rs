@@ -17,6 +17,12 @@
 //! to list a wardrobe: [`Whering::list_pieces`] and [`Whering::get_piece`], with the query the web
 //! app sends. The extension's fingerprint does not cover them and the drift check cannot see a
 //! change to them; it would show as `wardrobe_whering_responses_total{class="client"}`.
+//!
+//! One call is neither's: [`Whering::set_piece_tags`], `PATCH piece/{id}?userId {attributes}`.
+//! Neither the extension nor the web app edits a piece; this was found by trying it on a test
+//! piece (2026-12-30). Whering replaces the piece's `attributes` (the tags its apps show) with the
+//! list sent, leaves every other field as it was, drops fields it does not take (`styles` is one),
+//! and answers the piece. Nothing watches it for drift either.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -320,6 +326,27 @@ impl Whering {
         let body = self.send(self.http.get(url)).await?;
         if !body.is_object() {
             return Err(WheringError::Unexpected("piece/{id} returned no piece".into()));
+        }
+        Ok(body)
+    }
+
+    /// A piece's tags, replaced (not an extension or web app call; see the module notes):
+    /// `PATCH piece/{id}?userId {attributes: [..]}`. Answers the piece.
+    pub async fn set_piece_tags(&self, id: &str, tags: &[String]) -> Result<Json, WheringError> {
+        let uid = self.uid().await?;
+        let mut url = self.url(&format!(
+            "piece/{}",
+            path_segment(id, "a piece id (use list_wardrobe)")?
+        ))?;
+        url.query_pairs_mut().append_pair("userId", &uid);
+        let req = self
+            .http
+            .patch(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(json!({ "attributes": tags }).to_string());
+        let body = self.send(req).await?;
+        if !body.is_object() {
+            return Err(WheringError::Unexpected("PATCH piece/{id} returned no piece".into()));
         }
         Ok(body)
     }

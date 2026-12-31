@@ -12,9 +12,10 @@ pace. Whering removes the background and classifies each piece itself. The
 image can be a URL, as with the extension, a file the user attached in
 ChatGPT, or base64; the server uploads the bytes itself either way, so no image
 needs public hosting. Two reads, the wardrobe list and a single piece, are the
-calls Whering's web app makes, since the extension has none. Whering's own
-fields cannot be edited from here, so the server keeps its own metadata for
-each piece (a name, category, brand, colours, materials, tags, garment
+calls Whering's web app makes, since the extension has none. One edit, a
+piece's tags (what the Whering app shows as Tags), uses a call none of
+Whering's clients publish, found by trying it. Whering's other fields cannot be
+edited from here, so the server also keeps its own metadata for each piece (a name, category, brand, colours, materials, tags, garment
 attributes such as collar or neckline, style tags, seasons, occasions, fit,
 styling notes) and outfits made of pieces, and never sends them to Whering.
 
@@ -41,7 +42,7 @@ the token check off. It serves one Whering account.
 | `list_moodboards` | The moodboards, with their ids | read-only |
 | `create_moodboard` | A new moodboard | |
 | `add_to_moodboard` | Up to 10 images onto a moodboard, as `items` like the above (no shop link), or `image_urls` as before | idempotent |
-| `list_wardrobe` | One page (12 pieces) of the wardrobe, as Whering's web app lists it: `{page, sort, search}`. Each piece: `id`, `category`, `image`, `created_at`, `archived`, `brand`, `shop_link`, `colours`, Whering's own `tags` and `fabrics`, `is_favorite`, `privacy`, `saved_by_us` (`external_id`, `saved_at`, `sha256`) when this server saved it, and `metadata` when it has some. Filters (`category`, `brand`, `colours`, `materials`, `tags`, `style_tags`, `seasons`, `occasions`: the metadata or Whering's own; `attributes`, `missing_attributes`, `fit`, `metadata_text`, `has_metadata`: the metadata) page through the matching pieces only, with `matched` | read-only |
+| `list_wardrobe` | One page (12 pieces) of the wardrobe, as Whering's web app lists it: `{page, sort, search}`. Each piece: `id`, `category`, `image`, `created_at`, `archived`, `brand`, `shop_link`, `colours`, Whering's own `tags`, `styles` and `fabrics`, `is_favorite`, `privacy`, `saved_by_us` (`external_id`, `saved_at`, `sha256`) when this server saved it, and `metadata` when it has some. Filters (`category`, `brand`, `colours`, `materials`, `tags`, `style_tags`, `seasons`, `occasions`: the metadata or Whering's own; `attributes`, `missing_attributes`, `fit`, `metadata_text`, `has_metadata`: the metadata) page through the matching pieces only, with `matched` | read-only |
 | `get_wardrobe_piece` | One piece by `id` or by the `external_id` it was saved with: the list's fields, plus `size`, `season`, `worn_count`, `price`, `care_details`, `comments`, and the `outfits` it is in | read-only |
 | `find_saved` | This server's own record of past saves, looked up by `external_id` or image `sha256` (up to 100 of each): destination, folder or moodboard, piece id, when. No Whering call | read-only |
 | `get_wardrobe_taxonomy` | The values in use: Whering's filter options for the wardrobe (categories, colours, fabrics, tags...), this server's metadata values (attributes by key) each with how many pieces have it, and the suggested attribute keys | read-only |
@@ -49,13 +50,15 @@ the token check off. It serves one Whering account.
 | `create_outfit` | An outfit of 1 to 20 pieces, with an optional `name`, `occasions`, `seasons`, `notes`. The same pieces make the same outfit (`replace` updates it) | idempotent; local |
 | `list_outfits` | The outfits, newest first, optionally only those with a `piece_id` or for an `occasion`. No Whering call | read-only; local |
 | `delete_outfit` | Delete an outfit by id; its pieces stay | destructive; local |
+| `update_wardrobe_items` | Up to 25 pieces, by `piece_id` or `external_id`, with Whering tags to add (`add_tags`, in Whering's form: `point collar` is sent as `point-collar`) and to remove (`remove_tags`), up to 20 each; `dry_run`. Changes the tags Whering and its app show, one piece about a second apart: each result is `updated`, `unchanged`, `would_update`, `failed` or `not_attempted`, with the tags before and after, `still_in_styles` and `new_to_this_wardrobe` | destructive; idempotent |
 
-Only `delete_outfit` is destructive, and only `list_outfits` and
-`delete_outfit` are closed-world. "Local" means the data is this server's own
-(see [Metadata and outfits](#metadata-and-outfits)): `set_piece_metadata` and
-`create_outfit` only read Whering, to check that the pieces exist. The server
-cannot edit or delete Whering's own fields or pieces; do that in the Whering
-app. New wardrobe pieces are public by default, as they are from the
+`delete_outfit` and `update_wardrobe_items` (which can remove tags) are the
+destructive tools, and only `list_outfits` and `delete_outfit` are
+closed-world. "Local" means the data is this server's own (see [Metadata and
+outfits](#metadata-and-outfits)): `set_piece_metadata` and `create_outfit` only
+read Whering, to check that the pieces exist. Apart from tags (see [Tag
+edits](#tag-edits)), the server cannot edit or delete Whering's own fields or
+pieces; do that in the Whering app. New wardrobe pieces are public by default, as they are from the
 extension.
 
 `saved_by_us` is how a collection kept elsewhere (say, a folder of audited
@@ -171,10 +174,40 @@ cover these two calls**: they are not the extension's, so they are not in its
 fingerprint or `IMPLEMENTED_METHODS`. A change on Whering's side shows as failed
 reads in `wardrobe_whering_responses_total{class="client"}`.
 
+### Tag edits
+
+`update_wardrobe_items` changes a piece's tags with
+`PATCH /app/v1/piece/<id>?userId=<uid>` and the JSON body
+`{"attributes": [<every tag the piece keeps>]}`. Neither the extension nor the
+web app makes this call (the web app cannot edit a piece). It was found by
+trying it on a throwaway piece, on 2026-12-30:
+
+- Whering replaces `attributes`, the list its apps show as Tags, with the list
+  sent, leaves every other field as it was, and answers the piece.
+- It drops fields it does not take without an error: `styles` is one. Whering
+  usually copies a piece's styles into its tags when it classifies it, so a
+  removed style stays in `styles` (shown on each piece) and is reported as
+  `still_in_styles`.
+- It takes any tag sent, including one no piece in the wardrobe had
+  (`point-collar`; `collar` was on one). Whering's own tags are lower case with
+  dashes, and the server sends added ones that way. A tag that no piece in the wardrobe has
+  yet is reported as `new_to_this_wardrobe`, as the app may show an unfamiliar
+  one as written.
+
+For each piece the server reads it (`GET piece/<id>`), works out the new list
+(the removed tags taken out, compared as case, dashes and spaces alike; the
+added ones it lacks put at the end), sends it only when it differs, and checks
+that the answer holds it. Pieces go one at a time, at least a second apart
+across calls, within 40 seconds a call; pieces left are `not_attempted`, and
+sending the call again is safe. Each change is logged (piece id, tags added
+and removed) and counted as
+`wardrobe_items_total{destination="tags",status=...}`. Nothing watches this
+call for drift: a change on Whering's side shows as failed edits.
+
 ### Metadata and outfits
 
-Whering's web app cannot edit a piece, and the Android app's edit calls are
-not known, so what an assistant or an audit knows about a piece is kept here,
+Whering's web app cannot edit a piece, and its tags are the only field this
+server changes (see [Tag edits](#tag-edits)), so what an assistant or an audit knows about a piece is kept here,
 in `DATA_DIR/overlay.json`, beside the ledger. It is never sent to Whering, and
 it stays out of the Whering app.
 
@@ -190,8 +223,8 @@ it stays out of the Whering app.
   pattern, closure, pockets, hem, cuffs, rise, leg, waist, lining, texture,
   formality, warmth, layer. `missing_attributes: ["collar"]` (with `category`)
   lists what is left to describe.
-- **Whering's own tags** (its `attributes` and `styles`, such as `round-neck`)
-  and fabrics are shown on each piece as `tags` and `fabrics`. Filters on
+- **Whering's own tags** (its `attributes`, such as `round-neck`), styles and
+  fabrics are shown on each piece as `tags`, `styles` and `fabrics`. Filters on
   colours, materials, tags, style tags, seasons, occasions, category and brand
   match them as well as the metadata; dashes, underscores and spaces compare
   alike. A piece can be named by the `external_id` it was saved with, so a sync
@@ -200,7 +233,7 @@ it stays out of the Whering app.
   every field empty is removed.
 - **Filtering** by metadata reads the whole wardrobe from Whering (up to 50
   pages of 12, in the order asked), keeps it for 30 seconds or until the next
-  wardrobe save, and pages through the matches itself. Within a field any
+  wardrobe save or tag edit, and pages through the matches itself. Within a field any
   value matches; every field given must match.
 - **Outfits** are named by their pieces: the id is `o-` and 12 hex characters
   of the SHA-256 of the sorted piece ids, so the same pieces always make the
@@ -216,6 +249,10 @@ it stays out of the Whering app.
   A call stops after `CALL_BUDGET_SECS`. Items not reached are returned as
   `not_attempted` with the reason and, at a cap, when it frees up. Sending
   the same batch again carries on.
+- **Tag edits read first.** `update_wardrobe_items` checks every item before
+  sending anything, reads each piece before changing it, sends a piece's tags
+  only when they differ, and checks what Whering kept. Pieces go a second
+  apart within 40 seconds a call, and `dry_run` sends nothing.
 - **No repeats.** Every save is written to `DATA_DIR/ledger.jsonl` (appended
   and synced per entry; a damaged line stops startup instead of being
   skipped). An image saved before to the same place, matched by URL or by

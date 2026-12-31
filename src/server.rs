@@ -40,9 +40,12 @@ again skips what was saved. Prefer the product's main photo, of the item alone, 
 Saves cannot be undone here (the extension cannot either): confirm the list with the user before saving many \
 items, and use `dry_run` to check images first. New wardrobe pieces are public by default. `list_wardrobe` and \
 `get_wardrobe_piece` read the wardrobe, marking the pieces this server saved; `find_saved` looks up past saves \
-by external_id or image hash. Whering's own fields (category, colours, privacy) cannot be edited or pieces deleted \
-here; the user does that in the Whering app. This server keeps its own metadata for each piece instead, which it \
-never sends to Whering: `set_piece_metadata` stores a name, category, brand, colours, materials, tags, \
+by external_id or image hash. `update_wardrobe_items` adds and removes Whering's own tags on pieces (the Tags the \
+Whering app shows, `tags` on each piece): prefer Whering's tag names (`get_wardrobe_taxonomy`, whering.tags) such \
+as collar, round-neck or long-sleeve, use dry_run first, and confirm with the user before removing tags from many pieces. \
+Whering's other fields (styles, category, colours, fabrics, privacy) cannot be edited or pieces deleted here; the \
+user does that in the Whering app. This server also keeps its own metadata for each piece, which it never sends to \
+Whering: `set_piece_metadata` stores a name, category, brand, colours, materials, tags, \
 attributes (garment details by key: collar, neckline, sleeve_length, pattern and so on), style tags, seasons, \
 occasions, fit and styling notes (by piece id or by the external_id it was saved with). Whering's own tags \
 (`tags` and `fabrics` on each piece) are often thin, so describe what the photo shows. `get_wardrobe_piece` and \
@@ -68,12 +71,38 @@ const WARDROBE_FRESH: Duration = Duration::from_secs(30);
 /// The most pieces one `set_piece_metadata` call changes.
 const MAX_METADATA_ITEMS: usize = 50;
 
+/// The most pieces one `update_wardrobe_items` call changes.
+const MAX_TAG_EDITS: usize = 25;
+
+/// The most tags one item adds, and the most it removes.
+const MAX_TAGS_PER_EDIT: usize = 20;
+
+/// The most tags a piece keeps after an edit.
+const MAX_PIECE_TAGS: usize = 40;
+
+/// The longest tag, in characters.
+const MAX_TAG_CHARS: usize = 50;
+
+/// The least time between two pieces' edits, across every call: a person's pace in the app.
+const EDIT_GAP: Duration = Duration::from_secs(1);
+
+/// How long one `update_wardrobe_items` call keeps going; pieces left are reported as not attempted.
+const EDIT_BUDGET: Duration = Duration::from_secs(40);
+
+/// Room left in the budget for one piece (a read and an edit).
+const EDIT_ROOM: Duration = Duration::from_secs(5);
+
 pub struct App {
     pub saver: Saver,
     pub pages: PageReader,
     pub overlay: Overlay,
     pub wardrobe: WardrobeCache,
+    pub edits: EditGate,
 }
+
+/// When the last tag edit went out. Held for a whole `update_wardrobe_items` call, so calls take turns.
+#[derive(Default)]
+pub struct EditGate(tokio::sync::Mutex<Option<Instant>>);
 
 /// The whole wardrobe as Whering last listed it, for lists filtered by metadata: read again after
 /// [`WARDROBE_FRESH`], or after a wardrobe save.
@@ -561,6 +590,34 @@ pub struct SetMetadataParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct TagEditItem {
+    /// The piece's id, from `list_wardrobe`. Give piece_id, external_id or both.
+    #[serde(default)]
+    pub piece_id: Option<String>,
+    /// The external_id the piece was saved with through this server (such as WRD-0005), in place of piece_id.
+    #[serde(default)]
+    pub external_id: Option<String>,
+    /// Tags to add, up to 20, in Whering's form: lower case, words joined by dashes (Point collar is sent as
+    /// point-collar). Prefer Whering's own tag names, which get_wardrobe_taxonomy lists under whering.tags, such
+    /// as collar, round-neck, short-sleeve, long-sleeve, sleeveless, plain, stripes. A tag the piece has is kept
+    /// once.
+    #[serde(default)]
+    pub add_tags: Vec<String>,
+    /// Tags to remove, up to 20. Case, dashes and spaces compare alike; a tag the piece does not have is ignored.
+    #[serde(default)]
+    pub remove_tags: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UpdateItemsParams {
+    /// Up to 25 pieces, each with the tags to add and to remove.
+    pub items: Vec<TagEditItem>,
+    /// Read each piece and report the tags it would have, without changing anything.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct CreateOutfitParams {
     /// The outfit's pieces, by id from `list_wardrobe`: 1 to 20.
     pub piece_ids: Vec<String>,
@@ -748,6 +805,7 @@ impl WardrobeServer {
         out.insert("shop_link".into(), p["shop_link"].clone());
         out.insert("colours".into(), json!(colour_names(&p["colours"])));
         out.insert("tags".into(), json!(whering_tags(p)));
+        out.insert("styles".into(), json!(strings(&p["styles"])));
         out.insert("fabrics".into(), json!(strings(&p["fabric"])));
         out.insert("is_favorite".into(), p["is_favorite"].clone());
         out.insert("privacy".into(), p["privacy"].clone());
@@ -851,6 +909,118 @@ impl WardrobeServer {
         self.app.wardrobe.put(l.clone());
         Ok(l)
     }
+
+    /// The tags Whering uses across the wardrobe (its list's filter options), as they compare; `None`
+    /// when the list cannot be read.
+    async fn wardrobe_tags(&self) -> Option<Vec<String>> {
+        let b = self
+            .app
+            .saver
+            .whering
+            .list_pieces(0, WardrobeSort::default().as_str(), None)
+            .await
+            .ok()?;
+        Some(
+            strings(&b["filtering_options"]["tags"])
+                .iter()
+                .map(|t| overlay::canon(t))
+                .collect(),
+        )
+    }
+
+    /// One piece's tag edit: read the piece, work out its new tags, and (unless `dry_run`) send them
+    /// and check what Whering kept. Answers the result's fields, and whether the Whering link broke.
+    async fn edit_tags(
+        &self,
+        plan: &TagPlan,
+        dry_run: bool,
+        known: Option<&Vec<String>>,
+    ) -> (serde_json::Map<String, Json>, bool) {
+        let mut r = serde_json::Map::new();
+        let failed = |mut r: serde_json::Map<String, Json>, e: String| {
+            r.insert("status".into(), json!("failed"));
+            r.insert("error".into(), json!(e));
+            r
+        };
+        let whering = &self.app.saver.whering;
+        let body = match whering.get_piece(&plan.id).await {
+            Ok(b) => b,
+            Err(WheringError::Api { status: 404, .. }) => {
+                return (failed(r, "there is no such piece in the wardrobe".into()), false)
+            }
+            Err(e) => {
+                let broken = e.is_link_failure();
+                return (failed(r, format!("could not read the piece: {e}")), broken);
+            }
+        };
+        let piece = the_piece(&body);
+        let before = whering_tags(piece);
+        let after = edited_tags(&before, &plan.add, &plan.remove);
+        r.insert("tags_before".into(), json!(before));
+        if after.len() > MAX_PIECE_TAGS {
+            return (failed(r, format!("a piece keeps at most {MAX_PIECE_TAGS} tags")), false);
+        }
+        let added = tags_missing_from(&after, &before);
+        let removed = tags_missing_from(&before, &after);
+        if added.is_empty() && removed.is_empty() {
+            r.insert("status".into(), json!("unchanged"));
+            r.insert("tags".into(), json!(before));
+            return (r, false);
+        }
+        let styles = strings(&piece["styles"]);
+        let in_styles: Vec<String> = removed
+            .iter()
+            .filter(|t| styles.iter().any(|s| overlay::canon(s) == overlay::canon(t)))
+            .cloned()
+            .collect();
+        let new_here: Vec<String> = match known {
+            Some(k) => added
+                .iter()
+                .filter(|t| !k.contains(&overlay::canon(t)))
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        };
+        let held = if dry_run {
+            r.insert("status".into(), json!("would_update"));
+            after
+        } else {
+            match whering.set_piece_tags(&plan.id, &after).await {
+                Ok(resp) => {
+                    let piece = the_piece(&resp);
+                    let held = if piece["attributes"].is_array() {
+                        whering_tags(piece)
+                    } else {
+                        after.clone()
+                    };
+                    if held != after {
+                        r.insert("tags".into(), json!(held));
+                        return (
+                            failed(r, "Whering answered, but did not keep the tags as sent".into()),
+                            false,
+                        );
+                    }
+                    tracing::info!(piece = %plan.id, added = ?added, removed = ?removed, "whering tags changed");
+                    r.insert("status".into(), json!("updated"));
+                    held
+                }
+                Err(e) => {
+                    let broken = e.is_link_failure();
+                    return (failed(r, format!("Whering refused the change: {e}")), broken);
+                }
+            }
+        };
+        r.insert("tags".into(), json!(held));
+        r.insert("added".into(), json!(added));
+        r.insert("removed".into(), json!(removed));
+        if !in_styles.is_empty() {
+            r.insert("still_in_styles".into(), json!(in_styles));
+        }
+        if !new_here.is_empty() {
+            r.insert("new_to_this_wardrobe".into(), json!(new_here));
+        }
+        (r, false)
+    }
 }
 
 /// The filter a `list_wardrobe` call gives, checked.
@@ -888,15 +1058,104 @@ fn strings(v: &Json) -> Vec<String> {
     out
 }
 
-/// Whering's own tags for a piece: its attributes, then any styles not among them.
+/// Whering's own tags for a piece, as its apps show them: its `attributes`. Whering's styles are
+/// copied into them when it classifies a piece, and stay in `styles` (which cannot be edited) when a
+/// tag is removed.
 fn whering_tags(p: &Json) -> Vec<String> {
-    let mut tags = strings(&p["attributes"]);
-    for s in strings(&p["styles"]) {
-        if !tags.contains(&s) {
-            tags.push(s);
+    strings(&p["attributes"])
+}
+
+/// A tag to add, in Whering's form: lower case, words joined by dashes.
+fn whering_tag(s: &str) -> Result<String, String> {
+    let t = overlay::canon(s).replace(' ', "-");
+    if t.is_empty() {
+        return Err("a tag is empty".into());
+    }
+    if t.chars().count() > MAX_TAG_CHARS
+        || !t
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Err(format!(
+            "a tag is 1 to {MAX_TAG_CHARS} letters a-z, digits and dashes, such as point-collar"
+        ));
+    }
+    Ok(t)
+}
+
+/// The tags an item adds and removes, checked: the added ones in Whering's form, the removed ones
+/// as they compare (`overlay::canon`).
+fn tag_edit(add: &[String], remove: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
+    if add.is_empty() && remove.is_empty() {
+        return Err("give add_tags, remove_tags or both".into());
+    }
+    if add.len() > MAX_TAGS_PER_EDIT || remove.len() > MAX_TAGS_PER_EDIT {
+        return Err(format!(
+            "at most {MAX_TAGS_PER_EDIT} add_tags and {MAX_TAGS_PER_EDIT} remove_tags per piece"
+        ));
+    }
+    let mut adds: Vec<String> = Vec::new();
+    for (i, a) in add.iter().enumerate() {
+        let t = whering_tag(a).map_err(|e| format!("add_tags[{i}]: {e}"))?;
+        if !adds.contains(&t) {
+            adds.push(t);
         }
     }
-    tags
+    let mut removes: Vec<String> = Vec::new();
+    for (i, r) in remove.iter().enumerate() {
+        let t = overlay::canon(r);
+        if t.is_empty() || t.chars().count() > 2 * MAX_TAG_CHARS {
+            return Err(format!("remove_tags[{i}]: a tag is 1 to {MAX_TAG_CHARS} characters"));
+        }
+        if !removes.contains(&t) {
+            removes.push(t);
+        }
+    }
+    if let Some(t) = adds.iter().find(|a| removes.contains(&overlay::canon(a))) {
+        return Err(format!("{t} is in both add_tags and remove_tags"));
+    }
+    Ok((adds, removes))
+}
+
+/// `before` with the `remove` tags taken out (compared as `overlay::canon` does) and the `add` ones
+/// it lacks put at the end.
+fn edited_tags(before: &[String], add: &[String], remove: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = before
+        .iter()
+        .filter(|t| !remove.contains(&overlay::canon(t)))
+        .cloned()
+        .collect();
+    for a in add {
+        if !out.iter().any(|t| overlay::canon(t) == overlay::canon(a)) {
+            out.push(a.clone());
+        }
+    }
+    out
+}
+
+/// The tags of `of` that `other` lacks, compared as `overlay::canon` does.
+fn tags_missing_from(of: &[String], other: &[String]) -> Vec<String> {
+    of.iter()
+        .filter(|t| !other.iter().any(|o| overlay::canon(o) == overlay::canon(t)))
+        .cloned()
+        .collect()
+}
+
+/// A piece in an answer: the piece itself, or wrapped as `{piece}`.
+fn the_piece(body: &Json) -> &Json {
+    if body.get("id").is_none() && body["piece"].is_object() {
+        &body["piece"]
+    } else {
+        body
+    }
+}
+
+/// One piece's tag edit, ready to go.
+struct TagPlan {
+    slot: usize,
+    id: String,
+    add: Vec<String>,
+    remove: Vec<String>,
 }
 
 /// What Whering says of a piece, as filters compare it.
@@ -1253,12 +1512,7 @@ impl WardrobeServer {
             Ok(b) => b,
             Err(e) => return self.whering_failure(&e),
         };
-        // The piece itself, or wrapped as {piece}.
-        let piece = if body.get("id").is_none() && body["piece"].is_object() {
-            &body["piece"]
-        } else {
-            &body
-        };
+        let piece = the_piece(&body);
         let mut out = self.piece_summary(piece);
         let saved = out.remove("saved_by_us");
         let meta = out.remove("metadata");
@@ -1507,6 +1761,103 @@ impl WardrobeServer {
         ok(json!({ "results": results }))
     }
 
+    /// Change Whering's own tags on wardrobe pieces: the Tags the Whering app shows (`tags` in list_wardrobe and
+    /// get_wardrobe_piece), unlike set_piece_metadata, which stays on this server. Up to 25 pieces per call, each by
+    /// piece_id or by the external_id it was saved with, with tags to add and to remove (up to 20 each). Prefer
+    /// Whering's own tag names (get_wardrobe_taxonomy, whering.tags) such as collar, round-neck, long-sleeve or
+    /// short-sleeve; a new name is kept as sent, in lower case with dashes, and is reported as new_to_this_wardrobe.
+    /// Pieces go one at a time, about a second apart; use dry_run to see the tags each piece would get, and confirm
+    /// with the user before removing tags from many pieces. Whering's styles (`styles`), category, colours, fabrics
+    /// and privacy cannot be changed here: a removed tag that is also one of the piece's styles is reported as
+    /// still_in_styles. Returns one result per item: updated, unchanged, would_update (dry run), failed or
+    /// not_attempted (send those again), with the tags before and after.
+    #[tool(annotations(
+        title = "Update wardrobe items",
+        read_only_hint = false,
+        destructive_hint = true,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
+    async fn update_wardrobe_items(
+        &self,
+        Parameters(Args(p)): Parameters<Args<UpdateItemsParams>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if p.items.is_empty() || p.items.len() > MAX_TAG_EDITS {
+            return fail(format!("give 1 to {MAX_TAG_EDITS} items"));
+        }
+        // Every item is checked before anything is sent; a mistake is that item's failure.
+        let mut results: Vec<serde_json::Map<String, Json>> = Vec::new();
+        let mut plans: Vec<TagPlan> = Vec::new();
+        for (slot, item) in p.items.iter().enumerate() {
+            let mut r = serde_json::Map::new();
+            if let Some(x) = item.external_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                r.insert("external_id".into(), json!(x));
+            }
+            let checked = self
+                .resolve_piece(item.piece_id.as_deref(), item.external_id.as_deref())
+                .and_then(|id| {
+                    if plans.iter().any(|x| x.id == id) {
+                        Err(format!("piece {id} is in this call twice"))
+                    } else {
+                        Ok(id)
+                    }
+                })
+                .and_then(|id| tag_edit(&item.add_tags, &item.remove_tags).map(|(a, rm)| (id, a, rm)));
+            match checked {
+                Ok((id, add, remove)) => {
+                    r.insert("piece_id".into(), json!(id));
+                    plans.push(TagPlan { slot, id, add, remove });
+                }
+                Err(e) => {
+                    r.insert("status".into(), json!("failed"));
+                    r.insert("error".into(), json!(e));
+                }
+            }
+            results.push(r);
+        }
+        let known = if plans.iter().any(|x| !x.add.is_empty()) {
+            self.wardrobe_tags().await
+        } else {
+            None
+        };
+        let started = Instant::now();
+        let mut gate = self.app.edits.0.lock().await;
+        let mut stop: Option<&str> = None;
+        let mut changed = false;
+        for plan in &plans {
+            let r = &mut results[plan.slot];
+            let wait = gate.map_or(Duration::ZERO, |t| {
+                (t + EDIT_GAP).saturating_duration_since(Instant::now())
+            });
+            if stop.is_none() && started.elapsed() + wait + EDIT_ROOM > EDIT_BUDGET {
+                stop = Some("this call's time budget ran out; send this item again");
+            }
+            if let Some(why) = stop {
+                r.insert("status".into(), json!("not_attempted"));
+                r.insert("error".into(), json!(why));
+                continue;
+            }
+            tokio::time::sleep(wait).await;
+            let (out, broken) = self.edit_tags(plan, p.dry_run, known.as_ref()).await;
+            *gate = Some(Instant::now());
+            if broken {
+                self.app.saver.metrics.link(false);
+                stop = Some("the Whering link is broken (see whering_status); nothing more was sent");
+            }
+            if let Some(s) = out.get("status").and_then(Json::as_str) {
+                self.app.saver.metrics.item("tags", s);
+                changed |= s == "updated";
+            }
+            r.extend(out);
+        }
+        drop(gate);
+        if changed {
+            self.app.wardrobe.clear();
+        }
+        let results: Vec<Json> = results.into_iter().map(Json::Object).collect();
+        ok(json!({ "dry_run": p.dry_run, "results": results }))
+    }
+
     /// Keep an outfit: 1 to 20 wardrobe pieces by id, with an optional name, occasions, seasons and notes. It is
     /// kept on this server only and does not appear in the Whering app. The same pieces always make the same
     /// outfit: created, or exists (answered unchanged), or with replace, updated. Each piece must be in the
@@ -1645,6 +1996,48 @@ mod tests {
         assert_eq!(colour_names(&json!(null)), Vec::<String>::new());
         assert_eq!(name_of(&json!({"label": "Uniqlo"})).as_deref(), Some("Uniqlo"));
         assert_eq!(name_of(&json!(null)), None);
+    }
+
+    #[test]
+    fn tags_in_whering_form() {
+        assert_eq!(whering_tag(" Point  Collar ").unwrap(), "point-collar");
+        assert_eq!(whering_tag("short_sleeve").unwrap(), "short-sleeve");
+        assert_eq!(whering_tag("T-Shirt").unwrap(), "t-shirt");
+        assert_eq!(whering_tag("3-button").unwrap(), "3-button");
+        for bad in ["", " - ", "café", "a&b", "collar!", &"x".repeat(51)] {
+            assert!(whering_tag(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn tag_edits_compare_as_canon_and_keep_order() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let (add, remove) = tag_edit(&s(&["Collar", "collar", "point collar"]), &s(&["STREET", "street"])).unwrap();
+        assert_eq!(
+            (add.clone(), remove.clone()),
+            (s(&["collar", "point-collar"]), s(&["street"]))
+        );
+        let before = s(&["short-sleeve", "Street", "minimal", "Collar"]);
+        assert_eq!(
+            edited_tags(&before, &add, &remove),
+            s(&["short-sleeve", "minimal", "Collar", "point-collar"])
+        );
+        assert_eq!(
+            tags_missing_from(&before, &edited_tags(&before, &add, &remove)),
+            s(&["Street"])
+        );
+        assert!(tag_edit(&[], &[]).is_err());
+        assert!(tag_edit(&s(&["collar"]), &s(&["Collar"])).unwrap_err().contains("both"));
+        assert!(tag_edit(&vec!["a".to_string(); 21], &[]).is_err());
+        assert!(tag_edit(&[], &s(&[" "])).unwrap_err().starts_with("remove_tags[0]"));
+    }
+
+    #[test]
+    fn whering_tags_are_its_attributes() {
+        let p = json!({"attributes": ["round-neck", "minimal"], "styles": ["minimal", "street"]});
+        assert_eq!(whering_tags(&p), vec!["round-neck", "minimal"]);
+        assert_eq!(the_piece(&json!({"piece": {"id": "a"}}))["id"], json!("a"));
+        assert_eq!(the_piece(&json!({"id": "b", "piece": {"id": "a"}}))["id"], json!("b"));
     }
 
     #[test]

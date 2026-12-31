@@ -60,6 +60,7 @@ async fn start_with(max_request_bytes: usize) -> Running {
         pages: PageReader::for_tests(),
         overlay: Overlay::open(dir.path()).unwrap(),
         wardrobe: Default::default(),
+        edits: Default::default(),
     });
     let router = wardrobe_mcp::http::router(app, verifier, &[], max_request_bytes, CancellationToken::new());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -169,10 +170,11 @@ async fn tools_and_their_annotations() {
             "save_to_wardrobe",
             "save_to_wishlist",
             "set_piece_metadata",
+            "update_wardrobe_items",
             "whering_status",
         ]
     );
-    // Outfits are this server's alone: no Whering call, and deleting one is the only destructive tool.
+    // Outfits are this server's alone: no Whering call. Deleting one, and removing Whering tags, are the destructive tools.
     let local = ["list_outfits", "delete_outfit"];
     let savers = ["save_to_wardrobe", "save_to_wishlist", "add_to_moodboard"];
     for tool in tools {
@@ -198,7 +200,7 @@ async fn tools_and_their_annotations() {
         if !read_only {
             assert_eq!(
                 tool["annotations"]["destructiveHint"],
-                json!(name == "delete_outfit"),
+                json!(name == "delete_outfit" || name == "update_wardrobe_items"),
                 "{tool}"
             );
         }
@@ -709,7 +711,7 @@ async fn the_wardrobe_list_marks_what_this_server_saved() {
             "id": "hand1", "category": "jeans", "image": "https://firebasestorage.example/o/h-nobg.png",
             "created_at": "2025-12-30T00:00:00Z", "archived": false, "brand": "Levi's",
             "shop_link": "https://shop.example/jeans", "colours": ["Blue", "indigo"],
-            "tags": ["straight-leg", "five-pocket", "classic"], "fabrics": ["denim"], "is_favorite": true,
+            "tags": ["straight-leg", "five-pocket"], "styles": ["classic", "five-pocket"], "fabrics": ["denim"], "is_favorite": true,
             "privacy": "private",
         })
     );
@@ -1072,7 +1074,10 @@ async fn metadata_and_outfits_stay_on_this_server() {
 
     let (_, resp) = rpc(&r, Some(&t), call("get_wardrobe_taxonomy", json!({}))).await;
     let tax = structured(&resp);
-    assert_eq!(tax["whering"], json!({"colours": [], "brands": []}));
+    assert_eq!(
+        tax["whering"],
+        json!({"colours": [], "brands": [], "tags": ["round-neck", "short-sleeve"]})
+    );
     assert_eq!(tax["metadata"]["pieces"], json!(2));
     assert_eq!(
         tax["metadata"]["attributes"]["collar"],
@@ -1150,4 +1155,183 @@ async fn metadata_and_outfits_stay_on_this_server() {
     let kept = std::fs::read_to_string(r.dir.path().join("overlay.json")).unwrap();
     assert!(kept.contains("Cactuar tank") && kept.contains("Dark wash"));
     assert!(!ledger_text(&r).contains("Cactuar"));
+}
+
+#[tokio::test]
+async fn whering_tags_change_one_piece_at_a_time() {
+    let r = start().await;
+    let t = r.iss.token(OWNER, CLIENT);
+    initialize(&r, &t).await;
+    let mut shirt = piece(
+        "shirt1",
+        1_767_052_800_000,
+        "https://firebasestorage.example/o/s.png",
+        Value::Null,
+    );
+    shirt["attributes"] = json!(["short-sleeve", "minimal", "street"]);
+    shirt["styles"] = json!(["minimal", "street"]);
+    r.w.add_piece(shirt);
+    let mut tee = piece(
+        "tee1",
+        1_767_052_900_000,
+        "https://firebasestorage.example/o/t.png",
+        Value::Null,
+    );
+    tee["attributes"] = json!(["Round-Neck"]);
+    r.w.add_piece(tee);
+    r.w.clear_log();
+
+    // A dry run reads and reports, and sends nothing.
+    let edit =
+        json!({"piece_id": "shirt1", "add_tags": ["Collar", "point collar", "collar"], "remove_tags": ["STREET"]});
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call(
+            "update_wardrobe_items",
+            json!({"dry_run": true, "items": [edit.clone()]}),
+        ),
+    )
+    .await;
+    let out = structured(&resp);
+    assert_eq!(out["dry_run"], json!(true));
+    let want = json!({
+        "piece_id": "shirt1", "status": "would_update",
+        "tags_before": ["short-sleeve", "minimal", "street"],
+        "tags": ["short-sleeve", "minimal", "collar", "point-collar"],
+        "added": ["collar", "point-collar"], "removed": ["street"],
+        "still_in_styles": ["street"], "new_to_this_wardrobe": ["collar", "point-collar"],
+    });
+    assert_eq!(out["results"][0], want);
+    assert!(r.w.writes().is_empty());
+    r.w.clear_log();
+
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call(
+            "update_wardrobe_items",
+            json!({"items": [
+                edit,
+                {"piece_id": "tee1", "add_tags": ["round neck"]},
+                {"piece_id": "gone", "add_tags": ["collar"]},
+                {"piece_id": "shirt1", "add_tags": ["plain"]},
+                {"piece_id": "p2", "add_tags": ["bad tag!"]},
+                {"piece_id": "p3"},
+                {"piece_id": "p4", "add_tags": ["collar"], "remove_tags": ["Collar"]},
+                {"piece_id": "../users/x", "add_tags": ["collar"]},
+            ]}),
+        ),
+    )
+    .await;
+    let results = structured(&resp)["results"].as_array().unwrap().clone();
+    let mut updated = want.clone();
+    updated["status"] = json!("updated");
+    updated["new_to_this_wardrobe"] = json!(["collar", "point-collar"]);
+    assert_eq!(results[0], updated);
+    assert_eq!(
+        results[1],
+        json!({"piece_id": "tee1", "status": "unchanged", "tags_before": ["Round-Neck"], "tags": ["Round-Neck"]})
+    );
+    let error = |i: usize| results[i]["error"].as_str().unwrap().to_string();
+    assert_eq!(results[2]["status"], json!("failed"));
+    assert!(error(2).contains("no such piece"), "{}", error(2));
+    assert!(error(3).contains("in this call twice"), "{}", error(3));
+    assert!(error(4).starts_with("add_tags[0]: a tag is"), "{}", error(4));
+    assert!(error(5).contains("give add_tags, remove_tags or both"), "{}", error(5));
+    assert!(error(6).contains("in both add_tags and remove_tags"), "{}", error(6));
+    assert!(error(7).contains("not a piece id"), "{}", error(7));
+    assert!(results[2..].iter().all(|x| x["status"] == json!("failed")));
+
+    // One edit went out, as Whering takes it: the whole tag list, styles untouched.
+    let writes = r.w.writes();
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(
+        (
+            writes[0].method.as_str(),
+            writes[0].path.as_str(),
+            writes[0].query.as_deref()
+        ),
+        ("PATCH", "app/v1/piece/shirt1", Some(format!("userId={UID}").as_str()))
+    );
+    assert_eq!(
+        writes[0].body,
+        r#"{"attributes":["short-sleeve","minimal","collar","point-collar"]}"#
+    );
+    assert_eq!(writes[0].content_type.as_deref(), Some("application/json"));
+    let reads: Vec<String> =
+        r.w.api_log()
+            .iter()
+            .filter(|s| s.method == "GET" && s.path.starts_with("app/v1/piece/"))
+            .map(|s| s.path.clone())
+            .collect();
+    assert_eq!(
+        reads,
+        vec!["app/v1/piece/shirt1", "app/v1/piece/tee1", "app/v1/piece/gone"]
+    );
+
+    // The piece reads back changed, and the wardrobe filters by its new tags at once.
+    let (_, resp) = rpc(&r, Some(&t), call("get_wardrobe_piece", json!({"id": "shirt1"}))).await;
+    let one = structured(&resp);
+    assert_eq!(
+        one["tags"],
+        json!(["short-sleeve", "minimal", "collar", "point-collar"])
+    );
+    assert_eq!(one["styles"], json!(["minimal", "street"]));
+    let (_, resp) = rpc(&r, Some(&t), call("list_wardrobe", json!({"tags": ["Point Collar"]}))).await;
+    assert_eq!(structured(&resp)["matched"], json!(1));
+
+    // Sent again: nothing left to change. Now a known tag, it is no longer new.
+    let again = json!({"piece_id": "shirt1", "add_tags": ["collar"], "remove_tags": ["street"]});
+    let (_, resp) = rpc(&r, Some(&t), call("update_wardrobe_items", json!({"items": [again]}))).await;
+    assert_eq!(structured(&resp)["results"][0]["status"], json!("unchanged"));
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call(
+            "update_wardrobe_items",
+            json!({"dry_run": true, "items": [{"piece_id": "tee1", "add_tags": ["collar", "plain"]}]}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        structured(&resp)["results"][0]["new_to_this_wardrobe"],
+        json!(["plain"])
+    );
+
+    // A refusal is that piece's failure.
+    r.w.state.lock().unwrap().fail_next = Some((500, "boom".into()));
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call(
+            "update_wardrobe_items",
+            json!({"items": [{"piece_id": "tee1", "remove_tags": ["round-neck"]}]}),
+        ),
+    )
+    .await;
+    let res = &structured(&resp)["results"][0];
+    assert_eq!(res["status"], json!("failed"));
+    assert!(
+        res["error"].as_str().unwrap().contains("Whering refused the change"),
+        "{res}"
+    );
+    assert!(res["error"].as_str().unwrap().contains("boom"), "{res}");
+
+    // At most 25 pieces a call.
+    let many: Vec<Value> = (0..26)
+        .map(|i| json!({"piece_id": format!("p{i}"), "add_tags": ["collar"]}))
+        .collect();
+    let (_, resp) = rpc(&r, Some(&t), call("update_wardrobe_items", json!({"items": many}))).await;
+    assert!(tool_error(&resp).contains("1 to 25"));
+    let m = reqwest::get(format!("{}/metrics", r.url))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        m.contains(r#"wardrobe_items_total{destination="tags",status="updated"} 1"#),
+        "{m}"
+    );
 }
