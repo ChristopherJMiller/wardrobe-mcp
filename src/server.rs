@@ -42,10 +42,14 @@ items, and use `dry_run` to check images first. New wardrobe pieces are public b
 `get_wardrobe_piece` read the wardrobe, marking the pieces this server saved; `find_saved` looks up past saves \
 by external_id or image hash. Whering's own fields (category, colours, privacy) cannot be edited or pieces deleted \
 here; the user does that in the Whering app. This server keeps its own metadata for each piece instead, which it \
-never sends to Whering: `set_piece_metadata` stores a name, seasons, occasions, style tags, materials, fit and \
-styling notes (by piece id or by the external_id it was saved with); `get_wardrobe_piece` and `list_wardrobe` \
-show it, `list_wardrobe` filters by it (has_metadata: false finds pieces not yet described), and \
-`get_wardrobe_taxonomy` lists the values in use, Whering's and this server's. `create_outfit` keeps an outfit of \
+never sends to Whering: `set_piece_metadata` stores a name, category, brand, colours, materials, tags, \
+attributes (garment details by key: collar, neckline, sleeve_length, pattern and so on), style tags, seasons, \
+occasions, fit and styling notes (by piece id or by the external_id it was saved with). Whering's own tags \
+(`tags` and `fabrics` on each piece) are often thin, so describe what the photo shows. `get_wardrobe_piece` and \
+`list_wardrobe` show the metadata, and `list_wardrobe` filters by it and by Whering's own fields: tags, colours, \
+category, attributes (a key set to * matches any value), and missing_attributes (such as collar) or has_metadata: false to find what \
+is left to describe. `get_wardrobe_taxonomy` lists the values in use, Whering's and this server's, and the \
+suggested attribute keys: reuse them so pieces filter alike. `create_outfit` keeps an outfit of \
 pieces, also on this server only (it does not appear in the Whering app); `list_outfits` and `delete_outfit` \
 manage them.";
 
@@ -425,23 +429,45 @@ pub struct ListWardrobeParams {
     /// Text for Whering to search for, at most 100 characters.
     #[serde(default)]
     pub search: Option<String>,
-    /// Only pieces whose metadata (from set_piece_metadata) has any of these seasons. Every metadata filter given
-    /// must match; then pages hold the matching pieces, 12 each.
+    /// Only pieces whose category contains this text, in this server's metadata or Whering's own (such as
+    /// "shirt" or "short sleeved tshirt"; dashes and spaces match alike). With any filter, pages hold only the
+    /// matching pieces, 12 each, and every filter given must match.
     #[serde(default)]
-    pub seasons: Vec<String>,
-    /// Only pieces whose metadata has any of these occasions.
+    pub category: Option<String>,
+    /// Only pieces whose brand contains this text.
     #[serde(default)]
-    pub occasions: Vec<String>,
-    /// Only pieces whose metadata has any of these style tags.
+    pub brand: Option<String>,
+    /// Only pieces with any of these colours (metadata or Whering's).
     #[serde(default)]
-    pub style_tags: Vec<String>,
-    /// Only pieces whose metadata has any of these materials.
+    pub colours: Vec<String>,
+    /// Only pieces with any of these materials (metadata, or Whering's fabrics).
     #[serde(default)]
     pub materials: Vec<String>,
+    /// Only pieces with any of these tags (metadata, or Whering's own tags such as round-neck or short-sleeve).
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Only pieces with any of these style tags (metadata or Whering's styles).
+    #[serde(default)]
+    pub style_tags: Vec<String>,
+    /// Only pieces for any of these seasons (metadata or Whering's).
+    #[serde(default)]
+    pub seasons: Vec<String>,
+    /// Only pieces for any of these occasions (metadata or Whering's).
+    #[serde(default)]
+    pub occasions: Vec<String>,
+    /// Only pieces whose metadata has these attributes: key to value, such as {"collar": "button-down"}, or "*" for
+    /// any value.
+    #[serde(default)]
+    pub attributes: BTreeMap<String, String>,
+    /// Only pieces whose metadata does not have these attribute keys yet, such as ["collar"]: what is left to
+    /// describe. Combine with category.
+    #[serde(default)]
+    pub missing_attributes: Vec<String>,
     /// Only pieces whose metadata's fit contains this text.
     #[serde(default)]
     pub fit: Option<String>,
-    /// Only pieces whose metadata's name, fit or notes contain this text.
+    /// Only pieces whose metadata contains this text anywhere: name, category, brand, tags, attribute values, fit
+    /// or notes.
     #[serde(default)]
     pub metadata_text: Option<String>,
     /// true: only pieces with metadata; false: only pieces with none yet.
@@ -480,19 +506,42 @@ pub struct MetadataItem {
     /// A short name for the piece, such as "Cactuar tank": at most 100 characters.
     #[serde(default)]
     pub name: Option<String>,
-    /// Seasons it suits, such as summer or transitional. Lists hold up to 20 values of up to 50 characters, kept
-    /// in lower case.
+    /// What the piece is, in your words, where Whering's category is wrong or too broad: such as "oxford shirt"
+    /// or "chelsea boots". At most 100 characters.
+    #[serde(default)]
+    pub category: Option<String>,
+    /// The brand: at most 100 characters.
+    #[serde(default)]
+    pub brand: Option<String>,
+    /// Its colours, main one first, such as navy or off-white. Lists hold up to 20 values (tags 40) of up to 50
+    /// characters, kept in lower case.
+    #[serde(default)]
+    pub colours: Option<Vec<String>>,
+    /// Materials, such as cotton or merino wool.
+    #[serde(default)]
+    pub materials: Option<Vec<String>>,
+    /// Descriptive tags for anything worth finding it by: details, features, looks. Such as button-down collar,
+    /// chest pocket, raw hem, cropped, oversized, graphic print, waterproof.
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    /// Garment details as key to value, changed key by key (an empty value removes a key). Use these keys where
+    /// they apply, so pieces compare: collar (button-down, spread, mandarin, polo, none), neckline (crew, v-neck,
+    /// scoop, turtleneck), sleeve_length (sleeveless, short, three-quarter, long), length (cropped, regular,
+    /// longline, midi, maxi), pattern (solid, stripe, check, floral, graphic), closure (buttons, zip, pullover),
+    /// pockets, hem, cuffs, rise, leg (skinny, straight, wide), waist, lining, texture, formality (casual,
+    /// smart casual, business, formal), warmth (light, mid, warm), layer (base, mid, outer). Keys are lower case
+    /// with _ for spaces; at most 30 per piece.
+    #[serde(default)]
+    pub attributes: Option<BTreeMap<String, String>>,
+    /// Style tags, such as minimal, streetwear or preppy.
+    #[serde(default)]
+    pub style_tags: Option<Vec<String>>,
+    /// Seasons it suits, such as summer or transitional.
     #[serde(default)]
     pub seasons: Option<Vec<String>>,
     /// Occasions it suits, such as work, gym or wedding guest.
     #[serde(default)]
     pub occasions: Option<Vec<String>>,
-    /// Style tags, such as minimal, streetwear or preppy.
-    #[serde(default)]
-    pub style_tags: Option<Vec<String>>,
-    /// Materials, such as cotton or merino wool.
-    #[serde(default)]
-    pub materials: Option<Vec<String>>,
     /// The fit, such as relaxed or slim: at most 100 characters.
     #[serde(default)]
     pub fit: Option<String>,
@@ -698,6 +747,8 @@ impl WardrobeServer {
         out.insert("brand".into(), json!(name_of(&p["brand"])));
         out.insert("shop_link".into(), p["shop_link"].clone());
         out.insert("colours".into(), json!(colour_names(&p["colours"])));
+        out.insert("tags".into(), json!(whering_tags(p)));
+        out.insert("fabrics".into(), json!(strings(&p["fabric"])));
         out.insert("is_favorite".into(), p["is_favorite"].clone());
         out.insert("privacy".into(), p["privacy"].clone());
         if let Some(e) = id.as_deref().and_then(|id| self.app.saver.ledger.find_piece(id)) {
@@ -802,24 +853,80 @@ impl WardrobeServer {
     }
 }
 
-/// The metadata filter a `list_wardrobe` call gives, checked.
+/// The filter a `list_wardrobe` call gives, checked.
 fn wardrobe_filter(p: &ListWardrobeParams) -> Result<Filter, String> {
-    let short = |v: &Option<String>, field: &str| -> Result<Option<String>, String> {
-        let t = v.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        match t {
-            Some(t) if t.chars().count() > 100 => Err(format!("{field} is at most 100 characters")),
-            _ => Ok(t.map(str::to_lowercase)),
+    Filter::new(
+        p.category.as_deref(),
+        p.brand.as_deref(),
+        [
+            &p.colours,
+            &p.materials,
+            &p.tags,
+            &p.style_tags,
+            &p.seasons,
+            &p.occasions,
+        ],
+        &p.attributes,
+        &p.missing_attributes,
+        p.fit.as_deref(),
+        p.metadata_text.as_deref(),
+        p.has_metadata,
+    )
+}
+
+/// The strings of a Whering list: each string, or each object's name (or label, title, id).
+fn strings(v: &Json) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for x in v.as_array().into_iter().flatten() {
+        let s = name_of(x).or_else(|| x.get("id").and_then(Json::as_str).map(str::to_string));
+        if let Some(s) = s.filter(|s| !s.trim().is_empty()) {
+            if !out.contains(&s) {
+                out.push(s);
+            }
         }
-    };
-    Ok(Filter {
-        seasons: overlay::values(&p.seasons, "seasons")?,
-        occasions: overlay::values(&p.occasions, "occasions")?,
-        style_tags: overlay::values(&p.style_tags, "style_tags")?,
-        materials: overlay::values(&p.materials, "materials")?,
-        fit: short(&p.fit, "fit")?,
-        text: short(&p.metadata_text, "metadata_text")?,
-        has_metadata: p.has_metadata,
-    })
+    }
+    out
+}
+
+/// Whering's own tags for a piece: its attributes, then any styles not among them.
+fn whering_tags(p: &Json) -> Vec<String> {
+    let mut tags = strings(&p["attributes"]);
+    for s in strings(&p["styles"]) {
+        if !tags.contains(&s) {
+            tags.push(s);
+        }
+    }
+    tags
+}
+
+/// What Whering says of a piece, as filters compare it.
+fn native(p: &Json) -> overlay::Native {
+    let canon = |v: Vec<String>| -> Vec<String> { v.iter().map(|s| overlay::canon(s)).collect() };
+    let mut categories = Vec::new();
+    for k in ["tax", "piece_category", "piece_subcategory"] {
+        if let Some(s) = name_of(&p[k]) {
+            categories.push(overlay::canon(&s));
+        }
+    }
+    let mut colours = canon(strings(&p["colours"]));
+    colours.extend(
+        p["colours"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.get("id").and_then(Json::as_str))
+            .map(overlay::canon),
+    );
+    overlay::Native {
+        categories,
+        brand: name_of(&p["brand"]).map(|b| overlay::canon(&b)),
+        colours,
+        materials: canon(strings(&p["fabric"])),
+        tags: canon(whering_tags(p)),
+        style_tags: canon(strings(&p["styles"])),
+        seasons: canon(strings(&p["season"])),
+        occasions: canon(strings(&p["occasions"])),
+    }
 }
 
 /// An outfit as the outfit tools show it.
@@ -1071,7 +1178,10 @@ impl WardrobeServer {
             let matched: Vec<&Json> = all
                 .pieces
                 .iter()
-                .filter(|x| filter.matches(id_of(&x["id"]).and_then(|id| meta.get(&id)).map(|r| &r.fields)))
+                .filter(|x| {
+                    let m = id_of(&x["id"]).and_then(|id| meta.get(&id)).map(|r| &r.fields);
+                    filter.matches(m, &native(x))
+                })
                 .collect();
             let size = WARDROBE_PAGE_SIZE as usize;
             let start = (p.page as usize).saturating_mul(size);
@@ -1229,8 +1339,10 @@ impl WardrobeServer {
     }
 
     /// The vocabulary in use, to describe and filter pieces with: Whering's own filter options for the wardrobe
-    /// (its categories, colours, fabrics, tags and the rest), and the values this server's metadata uses (seasons,
-    /// occasions, style tags, materials, fits) with how many pieces have each.
+    /// (its categories, colours, fabrics, tags and the rest), the values this server's metadata uses (categories,
+    /// brands, colours, materials, tags, attributes by key, style tags, seasons, occasions, fits) with how many
+    /// pieces have each, and the attribute keys to use. Reuse these values when describing pieces, so they filter
+    /// alike.
     #[tool(annotations(title = "Get wardrobe taxonomy", read_only_hint = true, open_world_hint = true))]
     async fn get_wardrobe_taxonomy(&self) -> Result<CallToolResult, ErrorData> {
         let mut out = serde_json::Map::new();
@@ -1255,24 +1367,42 @@ impl WardrobeServer {
         }
         let meta = self.app.overlay.pieces();
         let fields: Vec<&overlay::Fields> = meta.values().map(|r| &r.fields).collect();
+        let mut by_key: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
+        for f in &fields {
+            for (k, v) in &f.attributes {
+                by_key.entry(k.as_str()).or_default().push(v);
+            }
+        }
+        let attributes: serde_json::Map<String, Json> = by_key
+            .into_iter()
+            .map(|(k, vs)| (k.to_string(), counts(vs.into_iter())))
+            .collect();
         out.insert(
             "metadata".into(),
             json!({
                 "pieces": fields.len(),
+                "categories": counts(fields.iter().filter_map(|f| f.category.as_ref())),
+                "brands": counts(fields.iter().filter_map(|f| f.brand.as_ref())),
+                "colours": counts(fields.iter().flat_map(|f| f.colours.iter())),
+                "materials": counts(fields.iter().flat_map(|f| f.materials.iter())),
+                "tags": counts(fields.iter().flat_map(|f| f.tags.iter())),
+                "attributes": attributes,
+                "style_tags": counts(fields.iter().flat_map(|f| f.style_tags.iter())),
                 "seasons": counts(fields.iter().flat_map(|f| f.seasons.iter())),
                 "occasions": counts(fields.iter().flat_map(|f| f.occasions.iter())),
-                "style_tags": counts(fields.iter().flat_map(|f| f.style_tags.iter())),
-                "materials": counts(fields.iter().flat_map(|f| f.materials.iter())),
                 "fits": counts(fields.iter().filter_map(|f| f.fit.as_ref())),
             }),
         );
+        out.insert("suggested_attributes".into(), json!(overlay::SUGGESTED_ATTRIBUTES));
         out.insert("outfits".into(), json!(self.app.overlay.outfits().len()));
         ok(Json::Object(out))
     }
 
-    /// Describe wardrobe pieces in this server's own metadata, which is never sent to Whering: a name, seasons,
-    /// occasions, style tags, materials, fit and styling notes. Up to 50 pieces per call, each by piece_id or by
-    /// the external_id it was saved with. Fields left out are kept (or, with replace, cleared); an empty list or
+    /// Describe wardrobe pieces in this server's own metadata, which is never sent to Whering: a name, category,
+    /// brand, colours, materials, tags, attributes (garment details such as collar, neckline, sleeve_length,
+    /// pattern), style tags, seasons, occasions, fit and styling notes. Whering's own tags are often missing or
+    /// thin: describe what the photo shows. Reuse the values get_wardrobe_taxonomy lists. Up to 50 pieces per
+    /// call, each by piece_id or by the external_id it was saved with. Attributes change key by key. Fields left out are kept (or, with replace, cleared); an empty list or
     /// string clears a field. Each piece must be in the wardrobe. Returns one result per item: set, unchanged,
     /// cleared (no metadata left) or failed, with the metadata now.
     #[tool(annotations(
@@ -1298,10 +1428,15 @@ impl WardrobeServer {
             }
             let change = FieldsIn {
                 name: item.name,
+                category: item.category,
+                brand: item.brand,
+                colours: item.colours,
+                materials: item.materials,
+                tags: item.tags,
+                attributes: item.attributes,
+                style_tags: item.style_tags,
                 seasons: item.seasons,
                 occasions: item.occasions,
-                style_tags: item.style_tags,
-                materials: item.materials,
                 fit: item.fit,
                 notes: item.notes,
             };

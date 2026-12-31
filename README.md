@@ -14,8 +14,9 @@ ChatGPT, or base64; the server uploads the bytes itself either way, so no image
 needs public hosting. Two reads, the wardrobe list and a single piece, are the
 calls Whering's web app makes, since the extension has none. Whering's own
 fields cannot be edited from here, so the server keeps its own metadata for
-each piece (a name, seasons, occasions, style tags, materials, fit, styling
-notes) and outfits made of pieces, and never sends them to Whering.
+each piece (a name, category, brand, colours, materials, tags, garment
+attributes such as collar or neckline, style tags, seasons, occasions, fit,
+styling notes) and outfits made of pieces, and never sends them to Whering.
 
 **This is not a public API.** It is the private API the extension uses, read
 from the extension's own code. Whering can change it at any time, and its
@@ -40,11 +41,11 @@ the token check off. It serves one Whering account.
 | `list_moodboards` | The moodboards, with their ids | read-only |
 | `create_moodboard` | A new moodboard | |
 | `add_to_moodboard` | Up to 10 images onto a moodboard, as `items` like the above (no shop link), or `image_urls` as before | idempotent |
-| `list_wardrobe` | One page (12 pieces) of the wardrobe, as Whering's web app lists it: `{page, sort, search}`. Each piece: `id`, `category`, `image`, `created_at`, `archived`, `brand`, `shop_link`, `colours`, `is_favorite`, `privacy`, `saved_by_us` (`external_id`, `saved_at`, `sha256`) when this server saved it, and `metadata` when it has some. Filters on that metadata (`seasons`, `occasions`, `style_tags`, `materials`, `fit`, `metadata_text`, `has_metadata`) page through the matching pieces only, with `matched` | read-only |
+| `list_wardrobe` | One page (12 pieces) of the wardrobe, as Whering's web app lists it: `{page, sort, search}`. Each piece: `id`, `category`, `image`, `created_at`, `archived`, `brand`, `shop_link`, `colours`, Whering's own `tags` and `fabrics`, `is_favorite`, `privacy`, `saved_by_us` (`external_id`, `saved_at`, `sha256`) when this server saved it, and `metadata` when it has some. Filters (`category`, `brand`, `colours`, `materials`, `tags`, `style_tags`, `seasons`, `occasions`: the metadata or Whering's own; `attributes`, `missing_attributes`, `fit`, `metadata_text`, `has_metadata`: the metadata) page through the matching pieces only, with `matched` | read-only |
 | `get_wardrobe_piece` | One piece by `id` or by the `external_id` it was saved with: the list's fields, plus `size`, `season`, `worn_count`, `price`, `care_details`, `comments`, and the `outfits` it is in | read-only |
 | `find_saved` | This server's own record of past saves, looked up by `external_id` or image `sha256` (up to 100 of each): destination, folder or moodboard, piece id, when. No Whering call | read-only |
-| `get_wardrobe_taxonomy` | The values in use: Whering's filter options for the wardrobe (categories, colours, fabrics, tags...) and this server's metadata values, each with how many pieces have it | read-only |
-| `set_piece_metadata` | Up to 50 pieces, by `piece_id` or `external_id`: `name`, `seasons`, `occasions`, `style_tags`, `materials`, `fit`, `notes`. Left-out fields are kept, or cleared with `replace` | idempotent; local |
+| `get_wardrobe_taxonomy` | The values in use: Whering's filter options for the wardrobe (categories, colours, fabrics, tags...), this server's metadata values (attributes by key) each with how many pieces have it, and the suggested attribute keys | read-only |
+| `set_piece_metadata` | Up to 50 pieces, by `piece_id` or `external_id`: `name`, `category`, `brand`, `colours`, `materials`, `tags`, `attributes` (key to value, such as `collar: button-down`), `style_tags`, `seasons`, `occasions`, `fit`, `notes`. Left-out fields are kept, or cleared with `replace`; attributes change key by key | idempotent; local |
 | `create_outfit` | An outfit of 1 to 20 pieces, with an optional `name`, `occasions`, `seasons`, `notes`. The same pieces make the same outfit (`replace` updates it) | idempotent; local |
 | `list_outfits` | The outfits, newest first, optionally only those with a `piece_id` or for an `occasion`. No Whering call | read-only; local |
 | `delete_outfit` | Delete an outfit by id; its pieces stay | destructive; local |
@@ -177,10 +178,23 @@ not known, so what an assistant or an audit knows about a piece is kept here,
 in `DATA_DIR/overlay.json`, beside the ledger. It is never sent to Whering, and
 it stays out of the Whering app.
 
-- **Metadata** is per piece id. List values (seasons, occasions, style tags,
-  materials) are kept trimmed and in lower case, each once, up to 20 per list
-  and 50 characters each; `name` and `fit` up to 100 characters, `notes` up to
-  2000. A piece can be named by the `external_id` it was saved with, so a sync
+- **Metadata** is per piece id. List values (colours, materials, tags, style
+  tags, seasons, occasions) are kept trimmed and in lower case, each once, up
+  to 20 per list (40 tags) and 50 characters each; `name`, `category`, `brand`
+  and `fit` up to 100 characters, `notes` up to 2000.
+- **Attributes** are garment details by key, up to 30 per piece: keys in lower
+  case with `_` for spaces and dashes (`Sleeve Length` is `sleeve_length`),
+  values in lower case. A call changes only the keys it names; an empty value
+  removes one. The keys to prefer, so pieces compare, are in the tool's schema
+  and `get_wardrobe_taxonomy`: collar, neckline, sleeve_length, length,
+  pattern, closure, pockets, hem, cuffs, rise, leg, waist, lining, texture,
+  formality, warmth, layer. `missing_attributes: ["collar"]` (with `category`)
+  lists what is left to describe.
+- **Whering's own tags** (its `attributes` and `styles`, such as `round-neck`)
+  and fabrics are shown on each piece as `tags` and `fabrics`. Filters on
+  colours, materials, tags, style tags, seasons, occasions, category and brand
+  match them as well as the metadata; dashes, underscores and spaces compare
+  alike. A piece can be named by the `external_id` it was saved with, so a sync
   from a sheet of `WRD-` ids needs no piece ids. Each piece must be in the
   wardrobe: saved by this server, or found by `GET piece/<id>`. Metadata with
   every field empty is removed.

@@ -2,8 +2,9 @@
 //!
 //! Whering keeps its own classification of a piece (category, colours, tags) and offers this
 //! server no way to edit it. What an assistant or a scheduled audit knows about a piece beyond that
-//! (a name, seasons, occasions, style tags, materials, fit and styling notes) is kept here instead,
-//! with the outfits put together from pieces. None of it is ever sent to Whering.
+//! (a name, its own category, brand and colours, materials, tags, attributes such as collar or
+//! neckline, style tags, seasons, occasions, fit and styling notes) is kept here instead, with
+//! the outfits put together from pieces. None of it is ever sent to Whering.
 //!
 //! One JSON document, `overlay.json`, rewritten whole on each change (to a temporary file, synced,
 //! then renamed over the old one), so a crash leaves the old version or the new one, never half of
@@ -21,28 +22,66 @@ use sha2::{Digest, Sha256};
 /// The most pieces with metadata, and the most outfits, the file keeps.
 pub const MAX_PIECES: usize = 5000;
 pub const MAX_OUTFITS: usize = 1000;
-/// The most values in one list field (seasons, occasions, style tags, materials).
+/// The most values in one list field (colours, seasons, occasions, style tags, materials).
 pub const MAX_VALUES: usize = 20;
-/// The longest list value, name or fit, and the longest notes, in characters.
+/// The most tags, and attributes, on one piece.
+pub const MAX_TAGS: usize = 40;
+pub const MAX_ATTRIBUTES: usize = 30;
+/// The longest list value or attribute value, attribute key, name, category, brand or fit, and the
+/// longest notes, in characters.
 pub const MAX_VALUE_CHARS: usize = 50;
+pub const MAX_KEY_CHARS: usize = 40;
 pub const MAX_NAME_CHARS: usize = 100;
 pub const MAX_NOTES_CHARS: usize = 2000;
 /// The most pieces in one outfit.
 pub const MAX_OUTFIT_PIECES: usize = 20;
 
-/// A piece's metadata. List values are lower case, trimmed, with single spaces, each once.
+/// Attribute keys to describe garments alike, so they can be filtered alike. Any other key may be
+/// used too.
+pub const SUGGESTED_ATTRIBUTES: &[&str] = &[
+    "collar",
+    "neckline",
+    "sleeve_length",
+    "length",
+    "pattern",
+    "closure",
+    "pockets",
+    "hem",
+    "cuffs",
+    "rise",
+    "leg",
+    "waist",
+    "lining",
+    "texture",
+    "formality",
+    "warmth",
+    "layer",
+];
+
+/// A piece's metadata. List and attribute values are lower case, trimmed, with single spaces, each
+/// once; attribute keys are lower case with `_` for spaces and dashes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fields {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brand: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colours: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub materials: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attributes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub style_tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seasons: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub occasions: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub style_tags: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub materials: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,14 +95,20 @@ impl Fields {
 }
 
 /// A change to a piece's metadata as a caller gives it: a field left out is kept (or, with
-/// `replace`, cleared); an empty list or string clears it.
+/// `replace`, cleared); an empty list or string clears it. Attributes are changed key by key: a key
+/// given an empty value is removed, keys left out are kept (or, with `replace`, dropped).
 #[derive(Debug, Clone, Default)]
 pub struct FieldsIn {
     pub name: Option<String>,
+    pub category: Option<String>,
+    pub brand: Option<String>,
+    pub colours: Option<Vec<String>>,
+    pub materials: Option<Vec<String>>,
+    pub tags: Option<Vec<String>>,
+    pub attributes: Option<BTreeMap<String, String>>,
+    pub style_tags: Option<Vec<String>>,
     pub seasons: Option<Vec<String>>,
     pub occasions: Option<Vec<String>>,
-    pub style_tags: Option<Vec<String>>,
-    pub materials: Option<Vec<String>>,
     pub fit: Option<String>,
     pub notes: Option<String>,
 }
@@ -173,11 +218,44 @@ fn text(v: &str, field: &str, max: usize, lines: bool) -> Result<Option<String>,
     Ok(Some(t.to_string()))
 }
 
-/// List values: trimmed, lower case, single-spaced, each once, in the order given.
-pub fn values(v: &[String], field: &str) -> Result<Vec<String>, String> {
+/// One value: trimmed, lower case, single-spaced.
+fn value(v: &str) -> String {
+    v.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// A value as filters compare it: lower case, with dashes and underscores read as spaces, so
+/// `round-neck`, `round_neck` and `Round neck` match.
+pub fn canon(v: &str) -> String {
+    v.to_lowercase()
+        .replace(['-', '_'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// An attribute key: lower case, with `_` for spaces and dashes; 1 to 40 of a-z 0-9 _.
+pub fn attribute_key(k: &str) -> Result<String, String> {
+    let key = canon(k).replace(' ', "_");
+    if key.is_empty() {
+        return Err("an attribute key is empty".into());
+    }
+    if key.chars().count() > MAX_KEY_CHARS {
+        return Err(format!("an attribute key is over {MAX_KEY_CHARS} characters"));
+    }
+    if !key
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    {
+        return Err(format!("attribute key {key:?} may hold only a-z, 0-9, spaces, - and _"));
+    }
+    Ok(key)
+}
+
+/// List values: trimmed, lower case, single-spaced, each once, in the order given, at most `max`.
+pub fn values(v: &[String], field: &str, max: usize) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     for (i, x) in v.iter().enumerate() {
-        let x = x.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let x = value(x);
         if x.is_empty() {
             continue;
         }
@@ -191,8 +269,35 @@ pub fn values(v: &[String], field: &str) -> Result<Vec<String>, String> {
             out.push(x);
         }
     }
-    if out.len() > MAX_VALUES {
-        return Err(format!("{field} holds at most {MAX_VALUES} values"));
+    if out.len() > max {
+        return Err(format!("{field} holds at most {max} values"));
+    }
+    Ok(out)
+}
+
+/// `attributes` changed key by key, from `base`.
+fn attributes(
+    base: &BTreeMap<String, String>,
+    change: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut out = base.clone();
+    for (k, v) in change {
+        let key = attribute_key(k)?;
+        let v = value(v);
+        if v.chars().count() > MAX_VALUE_CHARS {
+            return Err(format!("attributes.{key} is over {MAX_VALUE_CHARS} characters"));
+        }
+        if v.chars().any(char::is_control) {
+            return Err(format!("attributes.{key} holds a control character"));
+        }
+        if v.is_empty() {
+            out.remove(&key);
+        } else {
+            out.insert(key, v);
+        }
+    }
+    if out.len() > MAX_ATTRIBUTES {
+        return Err(format!("a piece has at most {MAX_ATTRIBUTES} attributes"));
     }
     Ok(out)
 }
@@ -201,8 +306,8 @@ pub fn values(v: &[String], field: &str) -> Result<Vec<String>, String> {
 pub fn apply(base: Option<&Fields>, change: &FieldsIn, replace: bool) -> Result<Fields, String> {
     let empty = Fields::default();
     let base = if replace { &empty } else { base.unwrap_or(&empty) };
-    let list = |given: &Option<Vec<String>>, old: &Vec<String>, field: &str| match given {
-        Some(v) => values(v, field),
+    let list = |given: &Option<Vec<String>>, old: &Vec<String>, field: &str, max: usize| match given {
+        Some(v) => values(v, field, max),
         None => Ok(old.clone()),
     };
     let one = |given: &Option<String>, old: &Option<String>, field: &str, max: usize, lines: bool| match given {
@@ -211,10 +316,18 @@ pub fn apply(base: Option<&Fields>, change: &FieldsIn, replace: bool) -> Result<
     };
     Ok(Fields {
         name: one(&change.name, &base.name, "name", MAX_NAME_CHARS, false)?,
-        seasons: list(&change.seasons, &base.seasons, "seasons")?,
-        occasions: list(&change.occasions, &base.occasions, "occasions")?,
-        style_tags: list(&change.style_tags, &base.style_tags, "style_tags")?,
-        materials: list(&change.materials, &base.materials, "materials")?,
+        category: one(&change.category, &base.category, "category", MAX_NAME_CHARS, false)?.map(|c| value(&c)),
+        brand: one(&change.brand, &base.brand, "brand", MAX_NAME_CHARS, false)?,
+        colours: list(&change.colours, &base.colours, "colours", MAX_VALUES)?,
+        materials: list(&change.materials, &base.materials, "materials", MAX_VALUES)?,
+        tags: list(&change.tags, &base.tags, "tags", MAX_TAGS)?,
+        attributes: match &change.attributes {
+            Some(m) => attributes(&base.attributes, m)?,
+            None => base.attributes.clone(),
+        },
+        style_tags: list(&change.style_tags, &base.style_tags, "style_tags", MAX_VALUES)?,
+        seasons: list(&change.seasons, &base.seasons, "seasons", MAX_VALUES)?,
+        occasions: list(&change.occasions, &base.occasions, "occasions", MAX_VALUES)?,
         fit: one(&change.fit, &base.fit, "fit", MAX_NAME_CHARS, false)?,
         notes: one(&change.notes, &base.notes, "notes", MAX_NOTES_CHARS, true)?,
     })
@@ -246,8 +359,8 @@ pub fn outfit_fields(o: &OutfitIn) -> Result<OutfitIn, String> {
             .map(|n| text(n, "name", MAX_NAME_CHARS, false))
             .transpose()?
             .flatten(),
-        occasions: values(&o.occasions, "occasions")?,
-        seasons: values(&o.seasons, "seasons")?,
+        occasions: values(&o.occasions, "occasions", MAX_VALUES)?,
+        seasons: values(&o.seasons, "seasons", MAX_VALUES)?,
         notes: o
             .notes
             .as_deref()
@@ -257,61 +370,163 @@ pub fn outfit_fields(o: &OutfitIn) -> Result<OutfitIn, String> {
     })
 }
 
-/// Which pieces a `list_wardrobe` call asks for by their metadata. Within a list field any value
-/// matches; every field given must match.
+/// What Whering itself says about a piece, for filters to match as well as the metadata: every
+/// value as [`canon`] makes it.
 #[derive(Debug, Clone, Default)]
-pub struct Filter {
+pub struct Native {
+    /// Its taxonomy id (`tax`) and any category and subcategory.
+    pub categories: Vec<String>,
+    pub brand: Option<String>,
+    /// Colour names and ids.
+    pub colours: Vec<String>,
+    /// Fabrics.
+    pub materials: Vec<String>,
+    /// Its attributes and styles, such as `round neck` or `minimal`.
+    pub tags: Vec<String>,
+    pub style_tags: Vec<String>,
     pub seasons: Vec<String>,
     pub occasions: Vec<String>,
-    pub style_tags: Vec<String>,
+}
+
+/// Which pieces a `list_wardrobe` call asks for. List filters match any of their values, in this
+/// server's metadata or in what Whering itself says; attribute, fit and text filters read the
+/// metadata only. Every filter given must match.
+#[derive(Debug, Clone, Default)]
+pub struct Filter {
+    /// Text the category contains.
+    pub category: Option<String>,
+    /// Text the brand contains.
+    pub brand: Option<String>,
+    pub colours: Vec<String>,
     pub materials: Vec<String>,
-    /// Text the fit contains, lower case.
+    pub tags: Vec<String>,
+    pub style_tags: Vec<String>,
+    pub seasons: Vec<String>,
+    pub occasions: Vec<String>,
+    /// Attribute key to the value it must have, or `*` for any value.
+    pub attributes: BTreeMap<String, String>,
+    /// Attribute keys the piece must not have yet.
+    pub missing_attributes: Vec<String>,
+    /// Text the fit contains.
     pub fit: Option<String>,
-    /// Text the name, fit or notes contain, lower case.
+    /// Text the metadata contains anywhere: name, category, brand, tags, attribute values, fit, notes.
     pub text: Option<String>,
     /// Only pieces with metadata (true) or without any (false).
     pub has_metadata: Option<bool>,
 }
 
 impl Filter {
-    pub fn is_active(&self) -> bool {
-        !(self.seasons.is_empty()
-            && self.occasions.is_empty()
-            && self.style_tags.is_empty()
-            && self.materials.is_empty()
-            && self.fit.is_none()
-            && self.text.is_none()
-            && self.has_metadata.is_none())
+    /// A filter from a caller's values: lists and texts made [`canon`], attribute keys checked.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        category: Option<&str>,
+        brand: Option<&str>,
+        lists: [&[String]; 6],
+        attributes: &BTreeMap<String, String>,
+        missing_attributes: &[String],
+        fit: Option<&str>,
+        text: Option<&str>,
+        has_metadata: Option<bool>,
+    ) -> Result<Filter, String> {
+        let short = |v: Option<&str>, field: &str| -> Result<Option<String>, String> {
+            match v.map(canon).filter(|s| !s.is_empty()) {
+                Some(t) if t.chars().count() > MAX_NAME_CHARS => {
+                    Err(format!("{field} is at most {MAX_NAME_CHARS} characters"))
+                }
+                t => Ok(t),
+            }
+        };
+        let names = ["colours", "materials", "tags", "style_tags", "seasons", "occasions"];
+        let mut l: Vec<Vec<String>> = Vec::new();
+        for (v, name) in lists.iter().zip(names) {
+            l.push(values(v, name, MAX_TAGS)?.iter().map(|x| canon(x)).collect());
+        }
+        let mut attrs = BTreeMap::new();
+        for (k, v) in attributes {
+            let v = v.trim();
+            attrs.insert(
+                attribute_key(k)?,
+                if v == "*" || v.is_empty() { "*".into() } else { canon(v) },
+            );
+        }
+        let missing = missing_attributes
+            .iter()
+            .map(|k| attribute_key(k))
+            .collect::<Result<Vec<_>, _>>()?;
+        let [colours, materials, tags, style_tags, seasons, occasions]: [Vec<String>; 6] =
+            l.try_into().map_err(|_| "filters".to_string())?;
+        Ok(Filter {
+            category: short(category, "category")?,
+            brand: short(brand, "brand")?,
+            colours,
+            materials,
+            tags,
+            style_tags,
+            seasons,
+            occasions,
+            attributes: attrs,
+            missing_attributes: missing,
+            fit: short(fit, "fit")?,
+            text: short(text, "metadata_text")?,
+            has_metadata,
+        })
     }
 
-    /// Whether a piece with this metadata (or none) matches.
-    pub fn matches(&self, rec: Option<&Fields>) -> bool {
+    pub fn is_active(&self) -> bool {
+        self.category.is_some()
+            || self.brand.is_some()
+            || !(self.colours.is_empty()
+                && self.materials.is_empty()
+                && self.tags.is_empty()
+                && self.style_tags.is_empty()
+                && self.seasons.is_empty()
+                && self.occasions.is_empty()
+                && self.attributes.is_empty()
+                && self.missing_attributes.is_empty())
+            || self.fit.is_some()
+            || self.text.is_some()
+            || self.has_metadata.is_some()
+    }
+
+    /// Whether a piece with this metadata (or none), and what Whering says of it, matches.
+    pub fn matches(&self, rec: Option<&Fields>, native: &Native) -> bool {
         if let Some(want) = self.has_metadata {
             if rec.is_some() != want {
                 return false;
             }
         }
-        let needs_fields = !(self.seasons.is_empty()
-            && self.occasions.is_empty()
-            && self.style_tags.is_empty()
-            && self.materials.is_empty()
-            && self.fit.is_none()
-            && self.text.is_none());
-        let Some(f) = rec else {
-            return !needs_fields;
+        let empty = Fields::default();
+        let f = rec.unwrap_or(&empty);
+        let any = |want: &[String], meta: &[String], native: &[String]| {
+            want.is_empty()
+                || want
+                    .iter()
+                    .any(|w| meta.iter().any(|m| canon(m) == *w) || native.contains(w))
         };
-        let any = |want: &Vec<String>, have: &Vec<String>| want.is_empty() || want.iter().any(|w| have.contains(w));
-        let contains =
-            |hay: &Option<String>, needle: &str| hay.as_deref().is_some_and(|h| h.to_lowercase().contains(needle));
-        any(&self.seasons, &f.seasons)
-            && any(&self.occasions, &f.occasions)
-            && any(&self.style_tags, &f.style_tags)
-            && any(&self.materials, &f.materials)
-            && self.fit.as_deref().is_none_or(|t| contains(&f.fit, t))
+        let has = |hay: Option<&str>, needle: &str| hay.is_some_and(|h| canon(h).contains(needle));
+        let in_category = |t: &str| has(f.category.as_deref(), t) || native.categories.iter().any(|c| c.contains(t));
+        let in_brand = |t: &str| has(f.brand.as_deref(), t) || native.brand.as_deref().is_some_and(|b| b.contains(t));
+        let in_metadata = |t: &str| {
+            [&f.name, &f.category, &f.brand, &f.fit, &f.notes]
+                .iter()
+                .any(|v| has(v.as_deref(), t))
+                || f.tags.iter().chain(f.attributes.values()).any(|v| canon(v).contains(t))
+        };
+        self.category.as_deref().is_none_or(in_category)
+            && self.brand.as_deref().is_none_or(in_brand)
+            && any(&self.colours, &f.colours, &native.colours)
+            && any(&self.materials, &f.materials, &native.materials)
+            && any(&self.tags, &f.tags, &native.tags)
+            && any(&self.style_tags, &f.style_tags, &native.style_tags)
+            && any(&self.seasons, &f.seasons, &native.seasons)
+            && any(&self.occasions, &f.occasions, &native.occasions)
             && self
-                .text
-                .as_deref()
-                .is_none_or(|t| contains(&f.name, t) || contains(&f.fit, t) || contains(&f.notes, t))
+                .attributes
+                .iter()
+                .all(|(k, v)| f.attributes.get(k).is_some_and(|x| v == "*" || canon(x) == *v))
+            && self.missing_attributes.iter().all(|k| !f.attributes.contains_key(k))
+            && self.fit.as_deref().is_none_or(|t| has(f.fit.as_deref(), t))
+            && self.text.as_deref().is_none_or(in_metadata)
     }
 }
 
@@ -709,59 +924,145 @@ mod tests {
 
     #[test]
     fn filters() {
-        let f = Fields {
-            name: Some("Cactuar tank".into()),
-            seasons: s(&["summer"]),
-            occasions: s(&["gym", "weekend"]),
-            fit: Some("Relaxed".into()),
-            notes: Some("Pairs with the black shorts".into()),
-            ..Fields::default()
+        let f = apply(
+            None,
+            &FieldsIn {
+                name: Some("Cactuar tank".into()),
+                category: Some("Tank Top".into()),
+                tags: Some(s(&["Racerback", "graphic print"])),
+                attributes: Some(BTreeMap::from([
+                    ("Sleeve Length".to_string(), "Sleeveless".to_string()),
+                    ("neckline".to_string(), "scoop".to_string()),
+                ])),
+                seasons: Some(s(&["summer"])),
+                occasions: Some(s(&["gym", "weekend"])),
+                fit: Some("Relaxed".into()),
+                notes: Some("Pairs with the black shorts".into()),
+                ..FieldsIn::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            f.attributes.get("sleeve_length").map(String::as_str),
+            Some("sleeveless")
+        );
+        assert_eq!(f.category.as_deref(), Some("tank top"));
+        let native = Native {
+            categories: vec!["vest top".into()],
+            tags: vec!["round neck".into(), "minimal".into()],
+            colours: vec!["navy".into()],
+            ..Native::default()
         };
-        let by = |flt: Filter| (flt.matches(Some(&f)), flt.matches(None));
+        let none = Native::default();
+        let filter = |category: Option<&str>,
+                      lists: [&[String]; 6],
+                      attrs: &[(&str, &str)],
+                      missing: &[&str],
+                      text: Option<&str>| {
+            let attrs: BTreeMap<String, String> = attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            Filter::new(category, None, lists, &attrs, &s(missing), None, text, None).unwrap()
+        };
+        let e: &[String] = &[];
+        // (with metadata and Whering's tags, with neither)
+        let by = |flt: Filter| (flt.matches(Some(&f), &native), flt.matches(None, &none));
         assert_eq!(by(Filter::default()), (true, true));
         assert!(!Filter::default().is_active());
+        let summer = s(&["Winter", "SUMMER"]);
         assert_eq!(
-            by(Filter {
-                seasons: s(&["winter", "summer"]),
-                ..Filter::default()
-            }),
+            by(filter(None, [e, e, e, e, &summer, e], &[], &[], None)),
             (true, false)
         );
+        // A tag matches in the metadata or in Whering's own tags, dashes or not.
+        let round = s(&["Round-Neck"]);
+        assert_eq!(by(filter(None, [e, e, &round, e, e, e], &[], &[], None)), (true, false));
+        let racer = s(&["racerback"]);
+        assert_eq!(by(filter(None, [e, e, &racer, e, e, e], &[], &[], None)), (true, false));
+        let navy = s(&["navy"]);
+        assert_eq!(by(filter(None, [&navy, e, e, e, e, e], &[], &[], None)), (true, false));
+        assert_eq!(by(filter(Some("vest"), [e; 6], &[], &[], None)), (true, false));
+        assert_eq!(by(filter(Some("tank"), [e; 6], &[], &[], None)), (true, false));
         assert_eq!(
-            by(Filter {
-                seasons: s(&["summer"]),
-                occasions: s(&["work"]),
-                ..Filter::default()
-            }),
+            by(filter(None, [e; 6], &[("sleeve-length", "sleeveless")], &[], None)),
+            (true, false)
+        );
+        assert_eq!(by(filter(None, [e; 6], &[("neckline", "*")], &[], None)), (true, false));
+        assert_eq!(by(filter(None, [e; 6], &[("collar", "*")], &[], None)), (false, false));
+        // Pieces still to describe: no collar recorded, with metadata or without.
+        assert_eq!(by(filter(None, [e; 6], &[], &["Collar"], None)), (true, true));
+        assert_eq!(by(filter(None, [e; 6], &[], &["neckline"], None)), (false, true));
+        assert_eq!(by(filter(None, [e; 6], &[], &[], Some("black shorts"))), (true, false));
+        assert_eq!(by(filter(None, [e; 6], &[], &[], Some("graphic"))), (true, false));
+        let work = s(&["work"]);
+        assert_eq!(
+            by(filter(None, [e, e, e, e, &summer, &work], &[], &[], None)),
             (false, false)
         );
+        let only = |has| Filter {
+            has_metadata: Some(has),
+            ..Filter::default()
+        };
+        assert_eq!(by(only(false)), (false, true));
+        assert_eq!(by(only(true)), (true, false));
+        assert!(Filter::new(
+            None,
+            None,
+            [e; 6],
+            &BTreeMap::from([("bad!".to_string(), "x".to_string())]),
+            &[],
+            None,
+            None,
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn attributes_change_key_by_key() {
+        let base = apply(
+            None,
+            &FieldsIn {
+                attributes: Some(BTreeMap::from([
+                    ("collar".to_string(), "Button-down".to_string()),
+                    ("pattern".to_string(), "plaid".to_string()),
+                ])),
+                ..FieldsIn::default()
+            },
+            false,
+        )
+        .unwrap();
+        let next = apply(
+            Some(&base),
+            &FieldsIn {
+                attributes: Some(BTreeMap::from([
+                    ("pattern".to_string(), String::new()),
+                    ("Sleeve length".to_string(), "long".to_string()),
+                ])),
+                ..FieldsIn::default()
+            },
+            false,
+        )
+        .unwrap();
         assert_eq!(
-            by(Filter {
-                fit: Some("relax".into()),
-                ..Filter::default()
-            }),
-            (true, false)
+            next.attributes,
+            BTreeMap::from([
+                ("collar".to_string(), "button-down".to_string()),
+                ("sleeve_length".to_string(), "long".to_string()),
+            ])
         );
-        assert_eq!(
-            by(Filter {
-                text: Some("black shorts".into()),
-                ..Filter::default()
-            }),
-            (true, false)
-        );
-        assert_eq!(
-            by(Filter {
-                has_metadata: Some(false),
-                ..Filter::default()
-            }),
-            (false, true)
-        );
-        assert_eq!(
-            by(Filter {
-                has_metadata: Some(true),
-                ..Filter::default()
-            }),
-            (true, false)
-        );
+        let too_many: BTreeMap<String, String> = (0..31).map(|i| (format!("k{i}"), "v".to_string())).collect();
+        assert!(apply(
+            None,
+            &FieldsIn {
+                attributes: Some(too_many),
+                ..FieldsIn::default()
+            },
+            false
+        )
+        .unwrap_err()
+        .contains("at most 30"));
+        assert!(attribute_key("x".repeat(41).as_str()).is_err());
+        assert_eq!(attribute_key(" Sleeve - Length ").unwrap(), "sleeve_length");
+        assert!(attribute_key("colour/main").is_err());
     }
 }

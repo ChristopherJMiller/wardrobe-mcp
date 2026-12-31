@@ -667,6 +667,7 @@ async fn the_wardrobe_list_marks_what_this_server_saved() {
         "shop_link": "https://shop.example/jeans", "privacy": "private", "is_favorite": true,
         "size": "W32 L32", "season": ["autumn", "winter"], "worn_count": 12, "price": 90,
         "care_details": "cold wash", "comments": "favourite pair",
+        "attributes": ["straight-leg", "five-pocket"], "styles": ["classic", "five-pocket"], "fabric": ["denim"],
     }));
     let (_, resp) = rpc(
         &r,
@@ -707,7 +708,8 @@ async fn the_wardrobe_list_marks_what_this_server_saved() {
         json!({
             "id": "hand1", "category": "jeans", "image": "https://firebasestorage.example/o/h-nobg.png",
             "created_at": "2025-12-30T00:00:00Z", "archived": false, "brand": "Levi's",
-            "shop_link": "https://shop.example/jeans", "colours": ["Blue", "indigo"], "is_favorite": true,
+            "shop_link": "https://shop.example/jeans", "colours": ["Blue", "indigo"],
+            "tags": ["straight-leg", "five-pocket", "classic"], "fabrics": ["denim"], "is_favorite": true,
             "privacy": "private",
         })
     );
@@ -882,7 +884,8 @@ async fn metadata_and_outfits_stay_on_this_server() {
             json!({"items": [
                 {"external_id": "WRD-0042", "name": "Cactuar tank", "seasons": ["Summer"],
                  "occasions": ["Gym", "weekend"], "fit": "Relaxed", "notes": "With the black shorts"},
-                {"piece_id": "hand1", "style_tags": ["Classic"], "materials": ["Denim"]},
+                {"piece_id": "hand1", "style_tags": ["Classic"], "materials": ["Denim"], "category": "Oxford Shirt",
+                 "tags": ["Chest pocket"], "attributes": {"Collar": "Button-Down", "sleeve length": "long"}},
                 {"piece_id": "gone"},
                 {"external_id": "WRD-9999", "name": "x"},
                 {"piece_id": "hand1", "name": "again"},
@@ -957,7 +960,7 @@ async fn metadata_and_outfits_stay_on_this_server() {
         Some(&t),
         call(
             "set_piece_metadata",
-            json!({"replace": true, "items": [{"piece_id": "hand1", "notes": "Dark wash"}]}),
+            json!({"replace": true, "items": [{"piece_id": "hand1", "notes": "Dark wash", "category": "Oxford Shirt", "attributes": {"collar": "button-down"}}]}),
         ),
     )
     .await;
@@ -965,6 +968,14 @@ async fn metadata_and_outfits_stay_on_this_server() {
     assert_eq!(m["notes"], json!("Dark wash"));
     assert!(m.get("style_tags").is_none(), "{m}");
 
+    // A tag Whering gave hand4 itself.
+    r.w.state
+        .lock()
+        .unwrap()
+        .pieces
+        .iter_mut()
+        .find(|p| p["id"] == json!("hand4"))
+        .unwrap()["attributes"] = json!(["round-neck", "short-sleeve"]);
     // The plain list shows metadata; filtered lists read the whole wardrobe once and page it themselves.
     r.w.clear_log();
     let (_, resp) = rpc(&r, Some(&t), call("list_wardrobe", json!({}))).await;
@@ -1016,6 +1027,45 @@ async fn metadata_and_outfits_stay_on_this_server() {
     assert_eq!(structured(&resp)["pieces"][0]["id"], json!("hand1"));
     let (_, resp) = rpc(&r, Some(&t), call("list_wardrobe", json!({"occasions": ["work"]}))).await;
     assert_eq!(structured(&resp)["matched"], json!(0));
+    let (_, resp) = rpc(&r, Some(&t), call("list_wardrobe", json!({"tags": ["Round neck"]}))).await;
+    let page = structured(&resp);
+    assert_eq!(
+        (page["matched"].clone(), page["pieces"][0]["id"].clone()),
+        (json!(1), json!("hand4"))
+    );
+    assert_eq!(page["pieces"][0]["tags"], json!(["round-neck", "short-sleeve"]));
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call("list_wardrobe", json!({"attributes": {"collar": "button down"}})),
+    )
+    .await;
+    assert_eq!(structured(&resp)["pieces"][0]["id"], json!("hand1"));
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call(
+            "list_wardrobe",
+            json!({"attributes": {"collar": "*"}, "category": "oxford"}),
+        ),
+    )
+    .await;
+    assert_eq!(structured(&resp)["matched"], json!(1));
+    // What is left to describe: no collar recorded yet, 14 of the 15.
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call("list_wardrobe", json!({"missing_attributes": ["Collar"]})),
+    )
+    .await;
+    assert_eq!(structured(&resp)["matched"], json!(14));
+    let (_, resp) = rpc(
+        &r,
+        Some(&t),
+        call("list_wardrobe", json!({"attributes": {"bad key!": "x"}})),
+    )
+    .await;
+    assert!(tool_error(&resp).contains("attribute key"));
     // One plain page, then two pages for the first filtered list; the rest came from that read.
     let lists = r.w.api_log().iter().filter(|s| s.path == "app/v1/piece").count();
     assert_eq!(lists, 3);
@@ -1024,6 +1074,18 @@ async fn metadata_and_outfits_stay_on_this_server() {
     let tax = structured(&resp);
     assert_eq!(tax["whering"], json!({"colours": [], "brands": []}));
     assert_eq!(tax["metadata"]["pieces"], json!(2));
+    assert_eq!(
+        tax["metadata"]["attributes"]["collar"],
+        json!([{"value": "button-down", "pieces": 1}])
+    );
+    assert_eq!(
+        tax["metadata"]["categories"],
+        json!([{"value": "oxford shirt", "pieces": 1}])
+    );
+    assert!(tax["suggested_attributes"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("neckline")));
     assert_eq!(
         tax["metadata"]["occasions"],
         json!([{"value": "gym", "pieces": 1}, {"value": "weekend", "pieces": 1}])
